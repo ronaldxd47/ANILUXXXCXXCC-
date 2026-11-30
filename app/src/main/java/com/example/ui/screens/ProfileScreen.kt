@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -28,6 +32,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.ReleaseNotificationManager
 import com.example.models.ProfileAvatar
 import com.example.ui.AnimeViewModel
 import com.example.ui.Screen
@@ -38,11 +44,23 @@ import com.example.ui.theme.SkyAccent
 @Composable
 fun ProfileScreen(viewModel: AnimeViewModel) {
     val context = LocalContext.current
-    val bookmarks by viewModel.bookmarkedAnime.collectAsState()
-    val history by viewModel.historyAnime.collectAsState()
-    val userProfile by viewModel.userProfile.collectAsState()
-    val playbackPrefs by viewModel.playbackPreferences.collectAsState()
-    val cacheSize by viewModel.cacheSize.collectAsState()
+    val bookmarks by viewModel.bookmarkedAnime.collectAsStateWithLifecycle()
+    val history by viewModel.historyAnime.collectAsStateWithLifecycle()
+    val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
+    val playbackPrefs by viewModel.playbackPreferences.collectAsStateWithLifecycle()
+    val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setNotifyUpdates(true)
+            Toast.makeText(context, "Pemberitahuan rilis diaktifkan", Toast.LENGTH_SHORT).show()
+        } else {
+            viewModel.setNotifyUpdates(false)
+            Toast.makeText(context, "Izin notifikasi diperlukan untuk pengingat rilis", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     var showEditProfileDialog by remember { mutableStateOf(false) }
     var showAvatarPickerDialog by remember { mutableStateOf(false) }
@@ -257,13 +275,15 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     title = "Auto-Play Episode Selanjutnya",
                     subtitle = "Otomatis memutar episode berikutnya setelah selesai",
                     checked = playbackPrefs.autoPlayNext,
+                    switchTag = "profile_autoplay_switch",
                     onCheckedChange = { viewModel.setAutoPlayNext(it) }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
-                    title = "Akselerasi Hardware",
-                    subtitle = "Gunakan decoder hardware perangkat untuk pemutaran halus",
+                    title = "Decoder Ekstensi Media3",
+                    subtitle = "Izinkan fallback ke decoder ekstensi bila decoder utama bermasalah",
                     checked = playbackPrefs.hardwareAccel,
+                    switchTag = "profile_extension_decoder_switch",
                     onCheckedChange = { viewModel.setHardwareAccel(it) }
                 )
             }
@@ -298,14 +318,29 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     title = "Mode Hemat Kuota",
                     subtitle = "Batasi resolusi maksimal 480p pada bitrate hemat",
                     checked = playbackPrefs.dataSaver,
+                    switchTag = "profile_datasaver_switch",
                     onCheckedChange = { viewModel.setDataSaver(it) }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
                     title = "Pemberitahuan Rilis",
-                    subtitle = "Pantau pembaruan rilis judul terbaru",
+                    subtitle = "Periksa berkala rilis episode baru dari daftar favorit",
                     checked = playbackPrefs.notifyUpdates,
-                    onCheckedChange = { viewModel.setNotifyUpdates(it) }
+                    switchTag = "profile_notify_switch",
+                    onCheckedChange = { enable ->
+                        if (enable) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                !ReleaseNotificationManager.hasNotificationPermission(context)
+                            ) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                viewModel.setNotifyUpdates(true)
+                                Toast.makeText(context, "Pemberitahuan rilis diaktifkan", Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            viewModel.setNotifyUpdates(false)
+                        }
+                    }
                 )
             }
         }
@@ -727,6 +762,8 @@ private fun SettingSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
+    switchTag: String? = null,
     onCheckedChange: (Boolean) -> Unit
 ) {
     Row(
@@ -741,7 +778,7 @@ private fun SettingSwitchRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
             )
             Text(
                 text = subtitle,
@@ -751,7 +788,9 @@ private fun SettingSwitchRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
+            modifier = if (switchTag != null) Modifier.testTag(switchTag) else Modifier,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
                 checkedTrackColor = MaterialTheme.colorScheme.primary

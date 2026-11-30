@@ -11,8 +11,8 @@ Kamu adalah "TechLead", seorang Senior Full-Stack Developer dan Software Archite
 - **Scraping & Domain Failover:** `BaseAnimestreamScraper` (OkHttp + DoH fallback + `Mutex`-serialized cancellable headless WebView) + `SamehadakuScraper`, `AnichinScraper`, `DonghubScraper`, dan `MalScraper` (dengan Jikan API v4 fallback).
 - **Streaming & Playback Engine:**
   - Plugin `HosterExtractorRegistry` (`BloggerExtractor`, `PackedHosterExtractor`, `GenericHtmlMediaExtractor`) + `ExtractorUtils` (unpacker JS & ekstraksi subtitle `.vtt`/`.srt`/`.ass`).
-  - `StreamResolver` -> bounded `StreamValidator` (4 KB probe, no OOM) -> `CandidateRanker` -> `PlaybackRouter`.
-  - `PlaybackController` (single-source-of-truth generation-guarded state machine) + `PlayerManager` (Media3 `ExoPlayer` reuse + `SubtitleTrack` binding) + `WebPlayerView` (HLS.js fallback).
+  - `StreamResolver` (cycle-guarded `ResolutionContext` + bounded HTML read) -> bounded `StreamValidator` (4 KB probe, `ValidationStatus` berbasis bukti, cache key ter-fingerprint) -> `CandidateRanker` (`RankedCandidate` diagnostics) -> `PlaybackRouter`.
+  - `PlaybackController` (single-source-of-truth generation-guarded state machine) + `PlayerManager` (`PolicyAwareHttpDataSource` per-stage + Media3 `ExoPlayer` reuse + `SubtitleTrack` & `CaptionStyleCompat` binding) + `WebPlayerView` (HLS.js fallback).
 - **Rencana Masa Depan:** Lapisan Repository & `HosterExtractor` didesain siap dimigrasi bertahap ke backend REST API (Express.js/NestJS + PostgreSQL/MongoDB) tanpa merombak ViewModel maupun UI.
 
 # DIRECTORY STRUCTURE
@@ -70,7 +70,7 @@ app/src/main/java/com/example/
 # ATURAN KEAMANAN & PRIVASI (SECURITY AWARENESS)
 - **HTTPS-by-Default:** `android:usesCleartextTraffic="false"` di `AndroidManifest.xml`; trafik HTTP lama hanya ditangani secara terkontrol di WebView fallback bila perlu.
 - **Redaksi Token Log:** Dilarang menulis URL mentah yang berpotensi memuat `?token=`, `?signature=`, `?expires=`, atau `?auth=` ke Logcat. Selalu gunakan `BaseAnimestreamScraper.redactForLog(url)` atau `PlayerManager.redactUrl(url)`.
-- **Bounded Network Reads:** Probe media di `StreamValidator` wajib dibatasi hanya beberapa KB awal untuk mencegah OOM/crash saat CDN mengabaikan header `Range`.
+- **Bounded Network Reads & Credential Isolation:** Probe media di `StreamValidator` (4 KB) dan pembacaan HTML di `BaseAnimestreamScraper`/`StreamResolver` (2–3 MB) wajib dibatasi. Header sensitif (`Cookie`/`Authorization`) pada `RequestPolicy` wajib diisolasi ke host origin yang diizinkan dan tidak pernah dikirim ke CDN pihak ketiga maupun request subtitle.
 - **Secrets & Environment Hygiene:** Dilarang menaruh API key/secret di kode sumber, `local.properties`, atau `metadata.json`. Gunakan `.env.example` (tanpa nilai asli) dan Secrets panel; pastikan `.env`, `*.keystore`, dan `google-services.json` tetap tercantum di `.gitignore`.
 
 # VERIFIKASI WAJIB SETELAH PERUBAHAN

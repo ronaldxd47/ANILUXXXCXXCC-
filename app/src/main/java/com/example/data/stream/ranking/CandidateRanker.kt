@@ -3,23 +3,38 @@ package com.example.data.stream.ranking
 import com.example.data.stream.model.ContainerFormat
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
+import com.example.data.stream.model.ValidationStatus
 
 /**
- * Engine penilai dan perangking candidate stream berdasarkan skor kelayakan (playability score).
- * Mengeliminasi tracking, ads, thumbnail, dan mengutamakan stream direct video (HLS/DASH/MP4).
+ * Hasil ranking terstruktur yang menyertakan alasan pemilihan (explainable ranking) dan penalti.
+ */
+data class RankedCandidate(
+    val candidate: StreamCandidate,
+    val score: Int,
+    val reasons: List<String>,
+    val penalties: List<String>
+)
+
+/**
+ * Engine penilai dan perangking candidate stream berbasis bukti validasi, kompatibilitas protokol/container,
+ * resolusi/codec, dan preferensi pemutaran.
  */
 object CandidateRanker {
 
     /**
-     * Memberikan score (0..100) kepada candidate stream.
+     * Menghitung skor (0..100, atau -100..-1 untuk blacklist) beserta alasan & penalti.
      */
-    fun calculateScore(candidate: StreamCandidate): Int {
-        var score = 0
+    fun evaluateCandidate(
+        candidate: StreamCandidate,
+        dataSaver: Boolean = false
+    ): RankedCandidate {
+        val reasons = mutableListOf<String>()
+        val penalties = mutableListOf<String>()
         val lowerUrl = candidate.url.lowercase()
 
-        // 1. Hard Penalties: Dead links, Ads, tracking, and web challenge pages
-        if (candidate.isDeadLink) {
-            return -100 // Blacklist Dead Links (HTTP 404 / 410 / Broken)
+        // 1. Hard Penalties
+        if (candidate.isDeadLink || candidate.validationStatus == ValidationStatus.REJECTED) {
+            return RankedCandidate(candidate.copy(score = -100), -100, emptyList(), listOf("Kandidat ditolak / dead link (${candidate.lastStatusCode})"))
         }
 
         if (lowerUrl.contains("googleads") ||
@@ -29,7 +44,7 @@ object CandidateRanker {
             lowerUrl.contains("popunder") ||
             lowerUrl.contains("adsterra")
         ) {
-            return -100 // Blacklist Ads
+            return RankedCandidate(candidate.copy(score = -100), -100, emptyList(), listOf("Domain iklan diblokir"))
         }
 
         if (lowerUrl.contains("analytics") ||
@@ -37,37 +52,81 @@ object CandidateRanker {
             lowerUrl.contains("/beacon") ||
             lowerUrl.contains("histats")
         ) {
-            return -90 // Blacklist Analytics/tracking
+            return RankedCandidate(candidate.copy(score = -90), -90, emptyList(), listOf("Tracker analytics diblokir"))
         }
 
         if (lowerUrl.endsWith(".jpg") || lowerUrl.endsWith(".png") ||
             lowerUrl.endsWith(".jpeg") || lowerUrl.endsWith(".webp") ||
             lowerUrl.contains("thumbnail") || lowerUrl.contains("/poster/")
         ) {
-            return -80 // Blacklist Images/Posters
+            return RankedCandidate(candidate.copy(score = -80), -80, emptyList(), listOf("Aset gambar non-video"))
         }
 
-        // 2. Base Playability Points
+        var score = 0
+
+        // 2. Protocol & Device Module Compatibility
         when (candidate.protocol) {
-            StreamProtocol.HLS -> score += 45 // Prioritas utama untuk streaming anime adaptive
-            StreamProtocol.DASH -> score += 40
+            StreamProtocol.HLS -> {
+                score += 40
+                reasons.add("Protokol adaptif HLS didukung Media3")
+            }
+            StreamProtocol.DASH -> {
+                score += 36
+                reasons.add("Protokol adaptif DASH didukung Media3")
+            }
             StreamProtocol.PROGRESSIVE -> {
-                score += when (candidate.container) {
-                    ContainerFormat.MP4, ContainerFormat.FMP4 -> 35
-                    ContainerFormat.WEBM, ContainerFormat.MATROSKA -> 30
-                    ContainerFormat.MPEG_TS -> 25
-                    else -> 20
+                val containerPoints = when (candidate.container) {
+                    ContainerFormat.MP4, ContainerFormat.FMP4 -> 32
+                    ContainerFormat.WEBM, ContainerFormat.MATROSKA -> 28
+                    ContainerFormat.MPEG_TS -> 24
+                    else -> 18
+                }
+                score += containerPoints
+                reasons.add("Progressive stream (${candidate.container.name})")
+            }
+            StreamProtocol.WEB_EMBED -> {
+                score += 12
+                reasons.add("WebView fallback embed")
+            }
+            StreamProtocol.SMOOTH_STREAMING, StreamProtocol.RTSP -> {
+                score += 8
+                penalties.add("Protokol ${candidate.protocol.name} tidak memiliki modul native Media3")
+            }
+            StreamProtocol.UNKNOWN -> {
+                score += 4
+                penalties.add("Protokol belum teridentifikasi")
+            }
+        }
+
+        // 3. Evidence-based Validation Status
+        when (candidate.validationStatus) {
+            ValidationStatus.PLAYBACK_CONFIRMED -> {
+                score += 35
+                reasons.add("Playback terkonfirmasi")
+            }
+            ValidationStatus.SUPPORTED -> {
+                score += 30
+                reasons.add("Format & codec didukung perangkat")
+            }
+            ValidationStatus.IDENTIFIED -> {
+                score += 25
+                reasons.add("Format media teridentifikasi lewat probe jaringan")
+            }
+            ValidationStatus.REACHABLE -> {
+                score += 12
+                reasons.add("Endpoint merespons HTTP sukses")
+            }
+            ValidationStatus.INCONCLUSIVE -> {
+                score -= 5
+                penalties.add("Bukti probe jaringan belum konklusif")
+            }
+            ValidationStatus.UNCHECKED -> {
+                if (candidate.isValidated) {
+                    score += 25
+                    reasons.add("Tervalidasi")
                 }
             }
-            StreamProtocol.SMOOTH_STREAMING -> score += 25
-            StreamProtocol.RTSP -> score += 20
-            StreamProtocol.WEB_EMBED -> score += 15 // Sandbox fallback
-            StreamProtocol.UNKNOWN -> score += 5
-        }
-
-        // 3. Validation Confidence
-        if (candidate.isValidated) {
-            score += 25
+            ValidationStatus.REJECTED -> Unit
         }
 
         // 4. MIME Type Validity
@@ -76,32 +135,92 @@ object CandidateRanker {
                 candidate.mimeType.contains("video/", ignoreCase = true) ||
                 candidate.mimeType.contains("dash+xml", ignoreCase = true)
             ) {
-                score += 15
+                score += 10
+                reasons.add("MIME media valid (${candidate.mimeType})")
             }
         }
 
-        // 5. Header Policies (Referer, Origin, User-Agent tersedia)
-        if (candidate.requestPolicy.referer != null) score += 5
-        if (candidate.requestPolicy.userAgent != null) score += 5
-
-        // 6. Direct Video Indicator
-        if (candidate.isDirectVideo) {
-            score += 15
+        // 5. Quality / Codec Metadata
+        val height = candidate.quality.height
+        if (height > 0) {
+            if (dataSaver) {
+                if (height <= 480) {
+                    score += 8
+                    reasons.add("Cocok untuk Mode Hemat Kuota (${height}p)")
+                } else if (height >= 1080) {
+                    score -= 6
+                    penalties.add("Resolusi tinggi saat Mode Hemat Kuota aktif")
+                }
+            } else {
+                when {
+                    height >= 1080 -> {
+                        score += 10
+                        reasons.add("Resolusi tinggi ${height}p")
+                    }
+                    height >= 720 -> {
+                        score += 7
+                        reasons.add("Resolusi HD ${height}p")
+                    }
+                    height >= 480 -> {
+                        score += 4
+                        reasons.add("Resolusi SD ${height}p")
+                    }
+                }
+            }
         }
 
-        return score.coerceIn(-100, 100)
+        candidate.videoCodec?.let { codec ->
+            val lowerCodec = codec.codecName.lowercase()
+            if (lowerCodec.contains("avc") || lowerCodec.contains("h264") || lowerCodec.contains("hevc") || lowerCodec.contains("vp9")) {
+                score += 5
+                reasons.add("Codec terdeteksi (${codec.codecName})")
+            }
+        }
+
+        // 6. Direct Playback Indicator
+        if (candidate.isDirectVideo) {
+            score += 10
+            reasons.add("Direct media stream")
+        }
+
+        // 7. Subtitle Bonus
+        if (candidate.subtitles.isNotEmpty()) {
+            score += 3
+            reasons.add("Menyertakan ${candidate.subtitles.size} track subtitle")
+        }
+
+        val finalScore = score.coerceIn(-100, 100)
+        return RankedCandidate(
+            candidate = candidate.copy(score = finalScore),
+            score = finalScore,
+            reasons = reasons,
+            penalties = penalties
+        )
+    }
+
+    fun calculateScore(candidate: StreamCandidate, dataSaver: Boolean = false): Int =
+        evaluateCandidate(candidate, dataSaver).score
+
+    /**
+     * Mengembalikan seluruh kandidat berperingkat beserta alasan & penaltinya untuk diagnostik UI.
+     */
+    fun rankWithDiagnostics(
+        candidates: List<StreamCandidate>,
+        dataSaver: Boolean = false
+    ): List<RankedCandidate> {
+        return candidates
+            .map { evaluateCandidate(it, dataSaver) }
+            .filter { it.score >= 0 }
+            .sortedWith(
+                compareByDescending<RankedCandidate> { it.score }
+                    .thenByDescending { it.candidate.confidence }
+            )
     }
 
     /**
      * Mengurutkan candidate dari score tertinggi ke terendah, memfilter blacklist.
      */
-    fun rankCandidates(candidates: List<StreamCandidate>): List<StreamCandidate> {
-        return candidates
-            .map { it.copy(score = calculateScore(it)) }
-            .filter { it.score > 0 }
-            .sortedWith(
-                compareByDescending<StreamCandidate> { it.score }
-                    .thenByDescending { it.confidence }
-            )
+    fun rankCandidates(candidates: List<StreamCandidate>, dataSaver: Boolean = false): List<StreamCandidate> {
+        return rankWithDiagnostics(candidates, dataSaver).map { it.candidate }
     }
 }

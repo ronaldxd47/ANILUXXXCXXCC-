@@ -124,14 +124,11 @@ class MultiSourceAnimeRepository(
         val rawScraped = mutableListOf<ScrapedAnime>()
         try {
             supervisorScope {
-                val d1 = async { safeFetch("Search-Samehadaku") { SamehadakuScraper.searchAnime(cleanQuery) } ?: emptyList() }
-                val d2 = async { safeFetch("Search-Anichin") { AnichinScraper.searchAnime(cleanQuery) } ?: emptyList() }
-                val d3 = async { safeFetch("Search-Donghub") { DonghubScraper.searchAnime(cleanQuery) } ?: emptyList() }
+                val d1 = async { safeFetch("Search-Samehadaku") { withTimeoutOrNull(timeout) { SamehadakuScraper.searchAnime(cleanQuery) } } ?: emptyList() }
+                val d2 = async { safeFetch("Search-Anichin") { withTimeoutOrNull(timeout) { AnichinScraper.searchAnime(cleanQuery) } } ?: emptyList() }
+                val d3 = async { safeFetch("Search-Donghub") { withTimeoutOrNull(timeout) { DonghubScraper.searchAnime(cleanQuery) } } ?: emptyList() }
 
-                val results = withTimeoutOrNull(timeout) {
-                    awaitAll(d1, d2, d3)
-                } ?: emptyList()
-
+                val results = awaitAll(d1, d2, d3)
                 for (res in results) {
                     rawScraped.addAll(res)
                 }

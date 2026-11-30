@@ -35,8 +35,33 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
+      - name: Run Offline Unit & Robolectric Tests
+        run: >
+          gradle :app:testDebugUnitTest
+          --tests "com.example.PlaybackPipelineTest"
+          --tests "com.example.PlaybackControllerAndUiTest"
+          --tests "com.example.ScraperTest.test day*"
+          --tests "com.example.ScraperTest.test cloudflare*"
+          --tests "com.example.ScraperTest.test animestream*"
+          --tests "com.example.ScraperTest.test schedule*"
+          --tests "com.example.ScraperTest.test episode*"
+          --tests "com.example.ScraperTest.test cancellation*"
+          --tests "com.example.ScraperTest.test mal*"
+
+      - name: Run Android Lint
+        run: gradle :app:lintDebug
+
       - name: Build Debug APK
         run: gradle assembleDebug
+
+      - name: Upload Test & Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vibestream-Reports
+          path: |
+            app/build/test-results/testDebugUnitTest/*.xml
+            app/build/reports/lint-results-debug.*
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

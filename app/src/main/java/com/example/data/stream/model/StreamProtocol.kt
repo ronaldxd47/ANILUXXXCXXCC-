@@ -15,8 +15,12 @@ enum class StreamProtocol {
     val isAdaptive: Boolean
         get() = this == HLS || this == DASH || this == SMOOTH_STREAMING
 
+    /**
+     * Hanya HLS, DASH, dan Progressive yang modul Media3-nya terpasang di aplikasi.
+     * RTSP dan SmoothStreaming belum menyertakan dependensi module Media3 terkait.
+     */
     val isNativeExoCompatible: Boolean
-        get() = this == PROGRESSIVE || this == HLS || this == DASH || this == SMOOTH_STREAMING || this == RTSP
+        get() = this == PROGRESSIVE || this == HLS || this == DASH
 }
 
 /**

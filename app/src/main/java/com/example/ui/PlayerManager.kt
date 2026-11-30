@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.graphics.Typeface
 import android.net.Uri
 import android.util.Log
 import androidx.annotation.OptIn
@@ -14,16 +16,21 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.ui.CaptionStyleCompat
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.StreamMediaType
 import com.example.data.stream.detector.ProtocolDetector
 import com.example.data.stream.model.ContainerFormat
+import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,10 +80,12 @@ class PlayerManager private constructor(context: Context) {
     private val _lastError = MutableStateFlow<PlaybackException?>(null)
     val lastError: StateFlow<PlaybackException?> = _lastError.asStateFlow()
 
+    private var defaultTargetQuality: String = "Auto"
+
     private val _currentQuality = MutableStateFlow("Auto")
     val currentQuality: StateFlow<String> = _currentQuality.asStateFlow()
 
-    private val _availableQualities = MutableStateFlow(listOf("Auto", "1080p", "720p", "480p", "360p"))
+    private val _availableQualities = MutableStateFlow(listOf("Auto"))
     val availableQualities: StateFlow<List<String>> = _availableQualities.asStateFlow()
 
     private var activeStream: ResolvedStream? = null
@@ -102,6 +111,35 @@ class PlayerManager private constructor(context: Context) {
             return url.replace(
                 Regex("([?&](?:token|sig|signature|expires|auth|key|tkn)=)[^&]+", RegexOption.IGNORE_CASE)
             ) { "${it.groupValues[1]}REDACTED" }
+        }
+
+        fun toCaptionStyleCompat(styleName: String): CaptionStyleCompat {
+            return when {
+                styleName.contains("Putih", ignoreCase = true) -> CaptionStyleCompat(
+                    AndroidColor.WHITE,
+                    AndroidColor.argb(160, 0, 0, 0),
+                    AndroidColor.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                    AndroidColor.BLACK,
+                    Typeface.SANS_SERIF
+                )
+                styleName.contains("Tanpa Latar", ignoreCase = true) || styleName.contains("Minimal", ignoreCase = true) -> CaptionStyleCompat(
+                    AndroidColor.WHITE,
+                    AndroidColor.TRANSPARENT,
+                    AndroidColor.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
+                    AndroidColor.BLACK,
+                    Typeface.SANS_SERIF
+                )
+                else -> CaptionStyleCompat( // "Kuning Sinematik"
+                    AndroidColor.rgb(255, 224, 102),
+                    AndroidColor.argb(145, 0, 0, 0),
+                    AndroidColor.TRANSPARENT,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                    AndroidColor.BLACK,
+                    Typeface.SANS_SERIF
+                )
+            }
         }
     }
 
@@ -227,6 +265,8 @@ class PlayerManager private constructor(context: Context) {
                         .sortedDescending()
                         .map { h ->
                             when {
+                                h >= 2000 -> "2160p"
+                                h >= 1400 -> "1440p"
                                 h >= 1000 -> "1080p"
                                 h >= 700 -> "720p"
                                 h >= 460 -> "480p"
@@ -235,6 +275,8 @@ class PlayerManager private constructor(context: Context) {
                         }
                         .distinct()
                     _availableQualities.value = listOf("Auto") + mapped
+                } else {
+                    _availableQualities.value = listOf("Auto")
                 }
                 externalPlayerListener?.onTracksChanged(tracks)
             }
@@ -265,8 +307,9 @@ class PlayerManager private constructor(context: Context) {
     ) {
         val accelChanged = hardwareAccel != hardwareAccelEnabled
         dataSaverEnabled = dataSaver
+        defaultTargetQuality = normalizeQualityLabel(defaultQuality)
         if (_currentQuality.value == "Auto" && defaultQuality.isNotBlank()) {
-            _currentQuality.value = normalizeQualityLabel(defaultQuality)
+            _currentQuality.value = defaultTargetQuality
         }
         if (accelChanged && exoPlayer != null) {
             val savedStream = activeStream
@@ -289,10 +332,12 @@ class PlayerManager private constructor(context: Context) {
         stream: ResolvedStream,
         playWhenReady: Boolean = true,
         startPositionMs: Long = 0L
-    ) {
-        val p = exoPlayer ?: return
+    ): Result<Unit> {
+        val p = exoPlayer ?: return Result.failure(IllegalStateException("ExoPlayer belum diinisialisasi"))
         activeStream = stream
         _lastError.value = null
+        _availableQualities.value = listOf("Auto")
+        _currentQuality.value = defaultTargetQuality
 
         try {
             val safeLogUrl = redactUrl(stream.url)
@@ -359,19 +404,26 @@ class PlayerManager private constructor(context: Context) {
             }
             val mediaItem = mediaItemBuilder.build()
 
-            val safeHeaders = sanitizeHeaders(stream.headers)
-            val userAgent = stream.headers["User-Agent"]?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
+            val userAgent = stream.requestPolicy.userAgent?.takeIf { it.isNotBlank() }
+                ?: stream.headers["User-Agent"]?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_USER_AGENT
+            val subtitleUrls = stream.subtitles.map { it.url }.toSet()
 
-            val streamHttpDataSourceFactory = DefaultHttpDataSource.Factory()
+            val baseHttpFactory = DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(25000)
                 .setReadTimeoutMs(25000)
                 .setTransferListener(bandwidthMeter)
-                .setDefaultRequestProperties(safeHeaders)
+
+            val policyDataSourceFactory = PolicyAwareHttpDataSourceFactory(
+                baseFactory = baseHttpFactory,
+                requestPolicy = stream.requestPolicy,
+                subtitleUrls = subtitleUrls
+            )
 
             val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
-                .setDataSourceFactory(streamHttpDataSourceFactory)
+                .setDataSourceFactory(policyDataSourceFactory)
 
             val mediaSource = mediaSourceFactory.createMediaSource(mediaItem)
 
@@ -383,8 +435,10 @@ class PlayerManager private constructor(context: Context) {
             if (playWhenReady) {
                 p.play()
             }
+            return Result.success(Unit)
         } catch (e: Exception) {
             Log.e(TAG, "Error preparing media source: ${e.message}", e)
+            return Result.failure(e)
         }
     }
 
@@ -393,11 +447,11 @@ class PlayerManager private constructor(context: Context) {
         candidate: StreamCandidate,
         playWhenReady: Boolean = true,
         startPositionMs: Long = 0L
-    ) {
-        prepareStream(candidate.toResolvedStream(), playWhenReady, startPositionMs)
+    ): Result<Unit> {
+        return prepareStream(candidate.toResolvedStream(), playWhenReady, startPositionMs)
     }
 
-    fun prepareMedia(mediaUrl: String, playWhenReady: Boolean = true) {
+    fun prepareMedia(mediaUrl: String, playWhenReady: Boolean = true): Result<Unit> {
         val protocol = ProtocolDetector.detect(mediaUrl, "", "")
         val mediaType = when (protocol) {
             StreamProtocol.HLS -> StreamMediaType.HLS
@@ -411,7 +465,7 @@ class PlayerManager private constructor(context: Context) {
             protocol = protocol,
             isDirectVideo = true
         )
-        prepareStream(stream, playWhenReady)
+        return prepareStream(stream, playWhenReady)
     }
 
     fun setVideoQuality(quality: String) {
@@ -427,6 +481,8 @@ class PlayerManager private constructor(context: Context) {
         builder.setMaxVideoBitrate(Int.MAX_VALUE)
 
         when (_currentQuality.value.lowercase()) {
+            "2160p" -> builder.setMaxVideoSize(3840, 2160)
+            "1440p" -> builder.setMaxVideoSize(2560, 1440)
             "1080p" -> builder.setMaxVideoSize(1920, 1080)
             "720p" -> builder.setMaxVideoSize(1280, 720)
             "480p" -> builder.setMaxVideoSize(854, 480)
@@ -442,6 +498,8 @@ class PlayerManager private constructor(context: Context) {
     }
 
     private fun normalizeQualityLabel(raw: String): String = when {
+        raw.contains("2160") -> "2160p"
+        raw.contains("1440") -> "1440p"
         raw.contains("1080") -> "1080p"
         raw.contains("720") -> "720p"
         raw.contains("480") -> "480p"
@@ -605,6 +663,72 @@ class PlayerManager private constructor(context: Context) {
                 _isBuffering.value = false
                 _playbackState.value = Player.STATE_IDLE
             }
+        }
+    }
+
+    /**
+     * DataSource.Factory yang memilih header dari RequestPolicy secara dinamis per request
+     * (manifest vs segmen vs key enkripsi vs subtitle) dengan isolasi credential lintas-origin.
+     */
+    private class PolicyAwareHttpDataSourceFactory(
+        private val baseFactory: DefaultHttpDataSource.Factory,
+        private val requestPolicy: RequestPolicy,
+        private val subtitleUrls: Set<String>
+    ) : DataSource.Factory {
+        override fun createDataSource(): DataSource {
+            return PolicyAwareHttpDataSource(
+                delegate = baseFactory.createDataSource() as DefaultHttpDataSource,
+                requestPolicy = requestPolicy,
+                subtitleUrls = subtitleUrls
+            )
+        }
+    }
+
+    private class PolicyAwareHttpDataSource(
+        private val delegate: DefaultHttpDataSource,
+        private val requestPolicy: RequestPolicy,
+        private val subtitleUrls: Set<String>
+    ) : DataSource {
+        override fun addTransferListener(transferListener: TransferListener) {
+            delegate.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long {
+            val url = dataSpec.uri.toString()
+            val lower = url.lowercase()
+            val isSubtitle = subtitleUrls.contains(url) ||
+                lower.contains(".vtt") || lower.contains(".srt") ||
+                lower.contains(".ass") || lower.contains(".ssa")
+            val isManifest = lower.contains(".m3u8") || lower.contains(".mpd")
+            val isKey = !isSubtitle && !isManifest &&
+                (lower.endsWith(".key") || lower.contains(".key?") || lower.contains("/key"))
+
+            delegate.clearAllRequestProperties()
+            requestPolicy.headersForRequest(
+                targetUrl = url,
+                isSubtitle = isSubtitle,
+                isKey = isKey,
+                isManifest = isManifest
+            ).forEach { (k, v) ->
+                if (!k.equals("User-Agent", ignoreCase = true) &&
+                    !k.equals("Host", ignoreCase = true) &&
+                    !k.equals("Content-Length", ignoreCase = true)
+                ) {
+                    delegate.setRequestProperty(k, v)
+                }
+            }
+            return delegate.open(dataSpec)
+        }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            delegate.read(buffer, offset, length)
+
+        override fun getUri(): Uri? = delegate.uri
+
+        override fun getResponseHeaders(): Map<String, List<String>> = delegate.responseHeaders
+
+        override fun close() {
+            delegate.close()
         }
     }
 }

@@ -25,6 +25,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -65,6 +66,7 @@ fun ExoVideoPlayer(
     dataSaver: Boolean = false,
     autoPlayNext: Boolean = true,
     defaultQuality: String = "Auto",
+    subtitleStyle: String = "Kuning Sinematik",
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onPlaybackEnded: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -81,9 +83,9 @@ fun ExoVideoPlayer(
 
     val playerManager = remember(context) { PlayerManager.getInstance(context) }
     val controller = remember(context, playerManager) { PlaybackController(context, playerManager, scope) }
-    val controllerState by controller.state.collectAsState()
-    val availableQualities by playerManager.availableQualities.collectAsState()
-    val currentQuality by playerManager.currentQuality.collectAsState()
+    val controllerState by controller.state.collectAsStateWithLifecycle()
+    val availableQualities by playerManager.availableQualities.collectAsStateWithLifecycle()
+    val currentQuality by playerManager.currentQuality.collectAsStateWithLifecycle()
 
     var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var isPlayingState by remember { mutableStateOf(false) }
@@ -294,6 +296,10 @@ fun ExoVideoPlayer(
                             useController = false
                             this.resizeMode = resizeMode
                             this.player = playerManager.player ?: exoPlayer
+                            subtitleView?.apply {
+                                setApplyEmbeddedStyles(false)
+                                setStyle(PlayerManager.toCaptionStyleCompat(subtitleStyle))
+                            }
                             layoutParams = ViewGroup.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -302,6 +308,10 @@ fun ExoVideoPlayer(
                     },
                     update = { view ->
                         view.resizeMode = resizeMode
+                        view.subtitleView?.apply {
+                            setApplyEmbeddedStyles(false)
+                            setStyle(PlayerManager.toCaptionStyleCompat(subtitleStyle))
+                        }
                         val activeInstance = playerManager.player ?: exoPlayer
                         if (view.player != activeInstance) {
                             view.player = activeInstance
@@ -340,7 +350,7 @@ fun ExoVideoPlayer(
                 )
 
                 if (controllerState.isResolving) {
-                    ResolvingOverlay()
+                    ResolvingOverlay(stageLabel = controllerState.pipelineStageLabel)
                 }
 
                 if (isBuffering && !controllerState.isResolving && !controllerState.hasPlaybackError) {

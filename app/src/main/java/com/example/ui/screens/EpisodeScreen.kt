@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AnimeSource
 import com.example.ui.AnimeViewModel
 import com.example.ui.ExoVideoPlayer
@@ -39,10 +40,10 @@ import com.example.utils.FormatUtils
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun EpisodeScreen(viewModel: AnimeViewModel) {
-    val episodeDetailState by viewModel.episodeDetail.collectAsState()
-    val animeDetailState by viewModel.animeDetail.collectAsState()
-    val selectedEpisodeUrl by viewModel.selectedEpisodeUrl.collectAsState()
-    val playbackPrefs by viewModel.playbackPreferences.collectAsState()
+    val episodeDetailState by viewModel.episodeDetail.collectAsStateWithLifecycle()
+    val animeDetailState by viewModel.animeDetail.collectAsStateWithLifecycle()
+    val selectedEpisodeUrl by viewModel.selectedEpisodeUrl.collectAsStateWithLifecycle()
+    val playbackPrefs by viewModel.playbackPreferences.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     val activeEpisodeUrl = selectedEpisodeUrl.orEmpty()
@@ -210,6 +211,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                             dataSaver = playbackPrefs.dataSaver,
                             autoPlayNext = playbackPrefs.autoPlayNext,
                             defaultQuality = playbackPrefs.defaultQuality,
+                            subtitleStyle = playbackPrefs.subtitleStyle,
                             onSaveProgress = { posMs, durMs ->
                                 viewModel.saveEpisodeProgress(activeEpisodeUrl, detail.title, posMs, durMs)
                             },
@@ -245,7 +247,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                                 val isSelected = activeEmbedServer == server.serverName
                                 Box(
                                     modifier = Modifier
-                                        .defaultMinSize(minHeight = 44.dp)
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(
                                             if (isSelected) MaterialTheme.colorScheme.primary
@@ -289,7 +291,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                             contentPadding = PaddingValues(horizontal = 20.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            itemsIndexed(episodesList, key = { idx, it -> "${idx}_${it.link}" }) { _, epItem ->
+                            itemsIndexed(episodesList, key = { idx, it -> "${idx}_${it.link}" }) { idx, epItem ->
                                 val isCurrentEp = epItem.link == activeEpisodeUrl || detail.title.contains(epItem.title, ignoreCase = true)
                                 Box(
                                     modifier = Modifier
@@ -308,7 +310,8 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                                         .clickable {
                                             if (!isCurrentEp) viewModel.selectEpisode(epItem.link)
                                         }
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                                        .testTag("episode_item_$idx"),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
@@ -430,12 +433,13 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
 
                                                 Box(
                                                     modifier = Modifier
-                                                        .defaultMinSize(minHeight = 44.dp)
+                                                        .defaultMinSize(minHeight = 48.dp)
                                                         .clip(RoundedCornerShape(8.dp))
                                                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
                                                         .clickable { showLinkDialog = true }
-                                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                                                        .testTag("download_link_${linkItem.host}"),
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Text(

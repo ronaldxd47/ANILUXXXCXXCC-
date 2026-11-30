@@ -8,6 +8,9 @@ import com.example.ui.PlaybackAction
 import com.example.ui.PlaybackEngine
 import com.example.ui.PlaybackErrorClassifier
 import com.example.ui.PlaybackSession
+import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -449,5 +452,361 @@ class PlaybackPipelineTest {
         val restored = com.example.data.stream.model.StreamCandidate.fromResolvedStream(resolved)
         assertEquals(2, restored.subtitles.size)
         assertEquals("https://cdn.example.com/subs/ep10_en.vtt", restored.subtitles[1].url)
+    }
+
+    @Test
+    fun `test container sniffer handles MPEG-TS boundary sizes without crashing`() {
+        val empty = byteArrayOf()
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.UNKNOWN,
+            com.example.data.stream.detector.ContainerSniffer.sniff(empty, "https://cdn.example.com/stream")
+        )
+
+        val size1 = byteArrayOf(0x47)
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.UNKNOWN,
+            com.example.data.stream.detector.ContainerSniffer.sniffMagicOnly(size1, "")
+        )
+
+        val size187 = ByteArray(187).apply { this[0] = 0x47 }
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.UNKNOWN,
+            com.example.data.stream.detector.ContainerSniffer.sniffMagicOnly(size187, "")
+        )
+
+        val size188 = ByteArray(188).apply { this[0] = 0x47 }
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.UNKNOWN,
+            com.example.data.stream.detector.ContainerSniffer.sniffMagicOnly(size188, "")
+        )
+
+        val size189 = ByteArray(189).apply {
+            this[0] = 0x47
+            this[188] = 0x47
+        }
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.MPEG_TS,
+            com.example.data.stream.detector.ContainerSniffer.sniffMagicOnly(size189, "")
+        )
+
+        val size376 = ByteArray(376).apply {
+            this[0] = 0x47
+            this[188] = 0x47
+        }
+        assertEquals(
+            com.example.data.stream.model.ContainerFormat.MPEG_TS,
+            com.example.data.stream.detector.ContainerSniffer.sniff(size376, "https://cdn.example.com/seg")
+        )
+    }
+
+    @Test
+    fun `test stream validator distinguishes real media evidence, 206 partial content, 204 empty, html, and ambiguous octet-stream`() {
+        fun buildResponse(
+            url: String,
+            code: Int,
+            contentType: String?,
+            body: ByteArray
+        ): okhttp3.Response {
+            val req = okhttp3.Request.Builder().url(url).build()
+            val mediaType = contentType?.toMediaTypeOrNull()
+            return okhttp3.Response.Builder()
+                .request(req)
+                .protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(code)
+                .message("OK")
+                .apply {
+                    if (contentType != null) header("Content-Type", contentType)
+                }
+                .body(body.toResponseBody(mediaType))
+                .build()
+        }
+
+        // 1. Valid HLS manifest (HTTP 200)
+        val hlsResp = buildResponse(
+            url = "https://cdn.example.com/master.m3u8",
+            code = 200,
+            contentType = "application/vnd.apple.mpegurl",
+            body = "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray()
+        )
+        val hlsResult = com.example.data.stream.StreamValidator.evaluateResponse(
+            url = "https://cdn.example.com/master.m3u8",
+            safeHeaders = emptyMap(),
+            resp = hlsResp
+        )
+        assertTrue(hlsResult is com.example.data.stream.StreamValidator.ValidationResult.Valid)
+        val validHls = hlsResult as com.example.data.stream.StreamValidator.ValidationResult.Valid
+        assertEquals(200, validHls.statusCode)
+        assertEquals(com.example.data.stream.model.ValidationStatus.IDENTIFIED, validHls.validationStatus)
+
+        // 2. Valid MP4 Partial Content (HTTP 206) even under application/octet-stream
+        val mp4Header = byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D)
+        val mp4Resp = buildResponse(
+            url = "https://cdn.example.com/video.mp4",
+            code = 206,
+            contentType = "application/octet-stream",
+            body = mp4Header
+        )
+        val mp4Result = com.example.data.stream.StreamValidator.evaluateResponse(
+            url = "https://cdn.example.com/video.mp4",
+            safeHeaders = emptyMap(),
+            resp = mp4Resp
+        )
+        assertTrue(mp4Result is com.example.data.stream.StreamValidator.ValidationResult.Valid)
+        val validMp4 = mp4Result as com.example.data.stream.StreamValidator.ValidationResult.Valid
+        assertEquals(206, validMp4.statusCode)
+        assertEquals(com.example.data.stream.model.ContainerFormat.MP4, validMp4.container)
+
+        // 3. Ambiguous application/octet-stream without magic bytes must NOT be Valid
+        val fakeMp4Resp = buildResponse(
+            url = "https://cdn.example.com/video.mp4",
+            code = 200,
+            contentType = "application/octet-stream",
+            body = "plain-garbage-payload-not-mp4".toByteArray()
+        )
+        val fakeMp4Result = com.example.data.stream.StreamValidator.evaluateResponse(
+            url = "https://cdn.example.com/video.mp4",
+            safeHeaders = emptyMap(),
+            resp = fakeMp4Resp
+        )
+        assertTrue(
+            "Ambiguous non-magic octet-stream must return Inconclusive",
+            fakeMp4Result is com.example.data.stream.StreamValidator.ValidationResult.Inconclusive
+        )
+
+        // 4. HTTP 204 No Content must be Invalid
+        val empty204Resp = buildResponse(
+            url = "https://cdn.example.com/video.mp4",
+            code = 204,
+            contentType = null,
+            body = byteArrayOf()
+        )
+        val empty204Result = com.example.data.stream.StreamValidator.evaluateResponse(
+            url = "https://cdn.example.com/video.mp4",
+            safeHeaders = emptyMap(),
+            resp = empty204Resp
+        )
+        assertTrue(empty204Result is com.example.data.stream.StreamValidator.ValidationResult.Invalid)
+        assertEquals(204, (empty204Result as com.example.data.stream.StreamValidator.ValidationResult.Invalid).statusCode)
+
+        // 5. HTML wrapper masquerading as HTTP 200 stream must be Invalid
+        val htmlResp = buildResponse(
+            url = "https://cdn.example.com/stream.m3u8",
+            code = 200,
+            contentType = "text/html; charset=utf-8",
+            body = "<!DOCTYPE html><html><title>Just a moment...</title></html>".toByteArray()
+        )
+        val htmlResult = com.example.data.stream.StreamValidator.evaluateResponse(
+            url = "https://cdn.example.com/stream.m3u8",
+            safeHeaders = emptyMap(),
+            resp = htmlResp
+        )
+        assertTrue(htmlResult is com.example.data.stream.StreamValidator.ValidationResult.Invalid)
+
+        // 6. Cache key must isolate different header contexts (Referer / Cookie)
+        val keyA = com.example.data.stream.StreamValidator.buildCacheKey(
+            "https://cdn.example.com/stream.m3u8",
+            mapOf("Referer" to "https://a.example/", "Cookie" to "sid=111")
+        )
+        val keyB = com.example.data.stream.StreamValidator.buildCacheKey(
+            "https://cdn.example.com/stream.m3u8",
+            mapOf("Referer" to "https://b.example/", "Cookie" to "sid=222")
+        )
+        assertTrue("Distinct header contexts should produce distinct cache keys", keyA != keyB)
+    }
+
+    @Test
+    fun `test request policy isolates credentials across origins and selects stage headers`() {
+        val policy = com.example.data.stream.model.RequestPolicy(
+            manifestHeaders = mapOf("X-Stage" to "manifest", "Cookie" to "session=secret", "Authorization" to "Bearer abc"),
+            segmentHeaders = mapOf("X-Stage" to "segment", "Cookie" to "session=secret"),
+            keyHeaders = mapOf("X-Stage" to "key", "Authorization" to "Bearer key-token"),
+            subtitleHeaders = mapOf("X-Stage" to "subtitle", "Cookie" to "session=secret"),
+            referer = "https://origin-player.example/embed/1",
+            cookie = "session=secret",
+            allowedCredentialHosts = setOf("origin-player.example", "cdn.origin-player.example")
+        )
+
+        val sameOriginManifest = policy.headersForRequest(
+            targetUrl = "https://cdn.origin-player.example/hls/master.m3u8",
+            isManifest = true
+        )
+        assertEquals("manifest", sameOriginManifest["X-Stage"])
+        assertEquals("session=secret", sameOriginManifest["Cookie"])
+        assertEquals("Bearer abc", sameOriginManifest["Authorization"])
+
+        val thirdPartySegment = policy.headersForRequest(
+            targetUrl = "https://thirdparty-cdn.otherdomain.net/seg1.ts",
+            isManifest = false
+        )
+        assertEquals("segment", thirdPartySegment["X-Stage"])
+        assertEquals("https://origin-player.example/embed/1", thirdPartySegment["Referer"])
+        assertTrue("Cookie must be stripped for third-party CDN", !thirdPartySegment.containsKey("Cookie"))
+        assertTrue("Authorization must be stripped for third-party CDN", !thirdPartySegment.containsKey("Authorization"))
+
+        val subtitleReq = policy.headersForRequest(
+            targetUrl = "https://cdn.origin-player.example/subs/id.vtt",
+            isSubtitle = true
+        )
+        assertEquals("subtitle", subtitleReq["X-Stage"])
+        assertTrue("Subtitle requests must never carry Cookie", !subtitleReq.containsKey("Cookie"))
+    }
+
+    @Test
+    fun `test playback router symmetry across candidate and resolved stream`() {
+        val sampleCandidates = listOf(
+            com.example.data.stream.model.StreamCandidate(
+                url = "https://cdn.example.com/master.m3u8",
+                protocol = com.example.data.stream.model.StreamProtocol.HLS,
+                isDirectVideo = true
+            ),
+            com.example.data.stream.model.StreamCandidate(
+                url = "https://cdn.example.com/manifest.mpd",
+                protocol = com.example.data.stream.model.StreamProtocol.DASH,
+                isDirectVideo = true
+            ),
+            com.example.data.stream.model.StreamCandidate(
+                url = "https://cdn.example.com/video.mp4",
+                protocol = com.example.data.stream.model.StreamProtocol.PROGRESSIVE,
+                container = com.example.data.stream.model.ContainerFormat.MP4,
+                isDirectVideo = true
+            ),
+            com.example.data.stream.model.StreamCandidate(
+                url = "https://hoster.example.com/embed/123",
+                protocol = com.example.data.stream.model.StreamProtocol.WEB_EMBED,
+                isDirectVideo = false
+            ),
+            com.example.data.stream.model.StreamCandidate(
+                url = "rtsp://stream.example.com/live",
+                protocol = com.example.data.stream.model.StreamProtocol.RTSP,
+                isDirectVideo = false
+            )
+        )
+
+        for (candidate in sampleCandidates) {
+            val resolved = candidate.toResolvedStream()
+            assertEquals(
+                "Router mismatch between StreamCandidate and ResolvedStream for ${candidate.protocol}",
+                com.example.playback.router.PlaybackRouter.route(candidate),
+                com.example.playback.router.PlaybackRouter.route(resolved)
+            )
+        }
+        assertEquals(
+            PlaybackEngine.WEBVIEW,
+            com.example.playback.router.PlaybackRouter.route(sampleCandidates.last())
+        )
+    }
+
+    @Test
+    fun `test candidate ranker respects dataSaver, validation status, and avoids artificial header inflation`() {
+        val identified480 = com.example.data.stream.model.StreamCandidate(
+            url = "https://cdn.example.com/480.m3u8",
+            protocol = com.example.data.stream.model.StreamProtocol.HLS,
+            quality = com.example.data.stream.model.QualityInfo("480p", 480),
+            validationStatus = com.example.data.stream.model.ValidationStatus.IDENTIFIED,
+            isValidated = true,
+            isDirectVideo = true
+        )
+        val inconclusive1080 = com.example.data.stream.model.StreamCandidate(
+            url = "https://cdn.example.com/1080.m3u8",
+            protocol = com.example.data.stream.model.StreamProtocol.HLS,
+            quality = com.example.data.stream.model.QualityInfo("1080p", 1080),
+            validationStatus = com.example.data.stream.model.ValidationStatus.INCONCLUSIVE,
+            isValidated = false,
+            isDirectVideo = true
+        )
+
+        val rankedDataSaver = com.example.data.stream.ranking.CandidateRanker.rankWithDiagnostics(
+            listOf(inconclusive1080, identified480),
+            dataSaver = true
+        )
+        assertEquals(identified480.url, rankedDataSaver.first().candidate.url)
+        assertTrue(rankedDataSaver.first().reasons.isNotEmpty())
+
+        val bareCandidate = com.example.data.stream.model.StreamCandidate(
+            url = "https://cdn.example.com/bare.m3u8",
+            protocol = com.example.data.stream.model.StreamProtocol.HLS,
+            isDirectVideo = true
+        )
+        val headeredCandidate = bareCandidate.copy(
+            requestPolicy = com.example.data.stream.model.RequestPolicy(referer = "https://anichin.vip")
+        )
+        assertEquals(
+            com.example.data.stream.ranking.CandidateRanker.calculateScore(bareCandidate),
+            com.example.data.stream.ranking.CandidateRanker.calculateScore(headeredCandidate)
+        )
+    }
+
+    @Test
+    fun `test ttl memory cache clear prevents stale in-flight fetch from repopulating cache`() = kotlinx.coroutines.runBlocking<Unit> {
+        val cache = com.example.data.cache.TtlMemoryCache<String, String>(defaultTtlMs = 60_000L)
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        val inFlightJob = launch {
+            cache.getOrFetch("key-1") {
+                started.complete(Unit)
+                release.await()
+                "stale-value"
+            }
+        }
+        started.await()
+        cache.clear()
+        release.complete(Unit)
+        inFlightJob.join()
+
+        var secondFetchCount = 0
+        val afterClear = cache.getOrFetch("key-1") {
+            secondFetchCount++
+            "fresh-after-clear"
+        }
+        assertEquals(1, secondFetchCount)
+        assertEquals("fresh-after-clear", afterClear)
+    }
+
+    @Test
+    fun `test local preferences repository uses sha256 progress keys, migrates legacy keys, and reports real cache size`() = kotlinx.coroutines.runBlocking {
+        val appContext = org.robolectric.RuntimeEnvironment.getApplication()
+        val prefs = appContext.getSharedPreferences("animestream_prefs", android.content.Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+
+        val legacyAnimeUrl = "https://anichin.cafe/renegade-immortal/"
+        val legacyEpUrl = "https://anichin.cafe/renegade-immortal-episode-55/"
+        prefs.edit()
+            .putLong("pos_${legacyEpUrl.hashCode()}", 123_456L)
+            .putString("last_ep_${legacyAnimeUrl.hashCode()}_url", legacyEpUrl)
+            .putString("last_ep_${legacyAnimeUrl.hashCode()}_title", "Episode 55")
+            .putLong("last_ep_${legacyAnimeUrl.hashCode()}_pos", 123_456L)
+            .putLong("last_ep_${legacyAnimeUrl.hashCode()}_dur", 1_200_000L)
+            .putLong("last_ep_${legacyAnimeUrl.hashCode()}_ts", 9_999L)
+            .commit()
+
+        val repo = com.example.data.LocalPreferencesRepository(appContext)
+        assertEquals(123_456L, repo.getPlaybackPosition(legacyEpUrl))
+        val migratedProgress = repo.getLastEpisodeProgress(legacyAnimeUrl)
+        assertEquals(legacyEpUrl, migratedProgress?.episodeUrl)
+        assertTrue(prefs.all.keys.any { it.startsWith("pos_sha_") })
+        assertTrue(prefs.all.keys.any { it.startsWith("last_ep_sha_") })
+
+        // Verify SHA-256 save & read
+        val newAnime = "https://samehadaku.email/one-piece/"
+        val newEp = "https://samehadaku.email/one-piece-episode-1100/"
+        repo.saveEpisodeProgress(
+            newAnime,
+            com.example.data.EpisodeProgress(newEp, "Episode 1100", 45_000L, 1_400_000L)
+        )
+        assertEquals(45_000L, repo.getPlaybackPosition(newEp))
+
+        // Verify clearAppCache clears regular cache files while preserving WebView subdir and measuring real remaining size
+        val tempFile = java.io.File(appContext.cacheDir, "probe_cache.tmp").apply {
+            writeBytes(ByteArray(2048))
+        }
+        val webViewDir = java.io.File(appContext.cacheDir, "WebView").apply { mkdirs() }
+        val webViewFile = java.io.File(webViewDir, "cookies.bin").apply {
+            writeBytes(ByteArray(3072))
+        }
+        val remainingLabel = repo.clearAppCache()
+        assertTrue("Regular cache file should be deleted", !tempFile.exists())
+        assertTrue("WebView cache file should be preserved", webViewFile.exists())
+        assertTrue("clearAppCache should return non-zero remaining size label, got: $remainingLabel", remainingLabel != "0 B" && remainingLabel != "0 KB")
     }
 }

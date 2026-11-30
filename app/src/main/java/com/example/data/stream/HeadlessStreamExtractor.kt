@@ -175,7 +175,7 @@ object HeadlessStreamExtractor {
                                             val candidate = StreamCandidate(
                                                 url = directSrc,
                                                 protocol = protocol,
-                                                container = if (protocol == StreamProtocol.HLS) ContainerFormat.MPEG_TS else ContainerFormat.MP4,
+                                                container = ContainerFormat.UNKNOWN,
                                                 requestPolicy = reqPolicy,
                                                 isDirectVideo = true,
                                                 originalPageUrl = pageUrl
@@ -227,7 +227,7 @@ object HeadlessStreamExtractor {
                                         val candidate = StreamCandidate(
                                             url = reqUrl,
                                             protocol = protocol,
-                                            container = if (protocol == StreamProtocol.HLS) ContainerFormat.MPEG_TS else ContainerFormat.MP4,
+                                            container = ContainerFormat.UNKNOWN,
                                             requestPolicy = RequestPolicy(
                                                 manifestHeaders = resolvedHeaders,
                                                 segmentHeaders = resolvedHeaders,

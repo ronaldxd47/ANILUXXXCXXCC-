@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun ResolvingOverlay(
+    stageLabel: String = "Menyiapkan sumber stream...",
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -38,7 +39,7 @@ fun ResolvingOverlay(
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "Menyiapkan sumber stream...",
+                text = stageLabel,
                 color = Color.White,
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold

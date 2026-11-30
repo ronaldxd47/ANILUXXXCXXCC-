@@ -69,6 +69,7 @@ abstract class BaseAnimestreamScraper(
 
         // Serialize headless scraper WebViews so concurrent startup fetches never thrash Chromium's renderer process
         private val scraperWebViewMutex = Mutex()
+        private const val MAX_HTML_BYTES = 3 * 1024 * 1024 // 3 MB bounded HTML read
 
         private const val CONTENT_SELECTORS =
             ".listupd .bs, .listupd .bsx, .listupd article, .post-show .animepost, .post-show article, .post-show ul li, .animepost, .utao, .bsx, .bs, .info-anime, .infox, .eplister, .listeps, .episodelist, .mirror, .east_player_option, .widget.schedule, .schedulepage, .listSchh, .bixbox .bs"
@@ -186,15 +187,32 @@ abstract class BaseAnimestreamScraper(
             .followRedirects(true)
             .followSslRedirects(true)
             .cookieJar(object : CookieJar {
-                private val cookiesMap = ConcurrentHashMap<String, List<Cookie>>()
+                private val lock = Any()
+                private val cookieStore = mutableListOf<Cookie>()
+
                 override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                    val existing = cookiesMap[url.host]?.toMutableList() ?: mutableListOf()
-                    existing.addAll(cookies)
-                    cookiesMap[url.host] = existing.distinctBy { it.name }
+                    val now = System.currentTimeMillis()
+                    synchronized(lock) {
+                        cookieStore.removeAll { it.expiresAt <= now }
+                        for (incoming in cookies) {
+                            cookieStore.removeAll { existing ->
+                                existing.name == incoming.name &&
+                                    existing.domain == incoming.domain &&
+                                    existing.path == incoming.path
+                            }
+                            if (incoming.expiresAt > now) {
+                                cookieStore.add(incoming)
+                            }
+                        }
+                    }
                 }
 
                 override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                    return cookiesMap[url.host] ?: emptyList()
+                    val now = System.currentTimeMillis()
+                    return synchronized(lock) {
+                        cookieStore.removeAll { it.expiresAt <= now }
+                        cookieStore.filter { it.matches(url) }
+                    }
                 }
             })
         if (useDoh) {
@@ -332,10 +350,27 @@ abstract class BaseAnimestreamScraper(
             if (!response.isSuccessful) return null
             val finalUrl = response.request.url.toString()
             val finalOrigin = "${response.request.url.scheme}://${response.request.url.host}"
-            val body = response.body?.string() ?: return null
+            val body = readHtmlBounded(response.body) ?: return null
             if (body.length < 512) return null
             val doc = Jsoup.parse(body, finalUrl)
             return finalOrigin to doc
+        }
+    }
+
+    private fun readHtmlBounded(body: okhttp3.ResponseBody?): String? {
+        if (body == null) return null
+        val charset = body.contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+        return body.byteStream().use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var remaining = MAX_HTML_BYTES
+            while (remaining > 0) {
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read == -1) break
+                out.write(buf, 0, read)
+                remaining -= read
+            }
+            out.toString(charset.name())
         }
     }
 

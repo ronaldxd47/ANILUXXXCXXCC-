@@ -5,6 +5,23 @@ import com.example.data.stream.StreamMediaType
 import java.util.UUID
 
 /**
+ * Status bukti validasi stream agar tidak mencampuradukkan endpoint reachable
+ * dengan media yang benar-benar teridentifikasi dan terkonfirmasi playable.
+ */
+enum class ValidationStatus {
+    UNCHECKED,
+    REACHABLE,
+    IDENTIFIED,
+    SUPPORTED,
+    PLAYBACK_CONFIRMED,
+    INCONCLUSIVE,
+    REJECTED;
+
+    val hasVerifiedMediaEvidence: Boolean
+        get() = this == IDENTIFIED || this == SUPPORTED || this == PLAYBACK_CONFIRMED
+}
+
+/**
  * Metadata codec video atau audio.
  */
 data class CodecInfo(
@@ -59,14 +76,17 @@ data class StreamCandidate(
     val originalPageUrl: String = "",
     val iframeChain: List<String> = emptyList(),
     val isLive: Boolean = false,
+    val validationStatus: ValidationStatus = ValidationStatus.UNCHECKED,
+    val validationReason: String = "",
     val isValidated: Boolean = false,
     val lastStatusCode: Int = 0
 ) {
     val isDeadLink: Boolean
-        get() = lastStatusCode == 404 || lastStatusCode == 410 || (lastStatusCode in 400..499 && lastStatusCode != 401 && lastStatusCode != 403 && lastStatusCode != 429)
+        get() = lastStatusCode == 404 || lastStatusCode == 410 ||
+            (lastStatusCode in 400..499 && lastStatusCode != 401 && lastStatusCode != 403 && lastStatusCode != 429)
 
     /**
-     * Konversi ke model ResolvedStream untuk interoperabilitas dengan UI dan player eksisting.
+     * Konversi ke model ResolvedStream tanpa kehilangan granularitas RequestPolicy, container, atau status validasi.
      */
     fun toResolvedStream(): ResolvedStream {
         val mappedMediaType = when (protocol) {
@@ -79,19 +99,25 @@ data class StreamCandidate(
             }
         }
 
+        val effectiveValidated = isValidated || validationStatus.hasVerifiedMediaEvidence
+
         return ResolvedStream(
             url = url,
             mediaType = mappedMediaType,
             protocol = protocol,
             container = container,
             headers = requestPolicy.toSafeHeaderMap(),
+            requestPolicy = requestPolicy,
             isDirectVideo = isDirectVideo || protocol.isAdaptive || container.isDirectVideo,
             serverName = providerName,
             originalIframeUrl = originalPageUrl.ifEmpty { url },
             quality = quality.label,
             contentType = mimeType ?: container.defaultMime,
             subtitles = subtitles,
-            isValidated = isValidated
+            validationStatus = validationStatus,
+            validationReason = validationReason,
+            isValidated = effectiveValidated,
+            lastStatusCode = lastStatusCode
         )
     }
 
@@ -128,13 +154,20 @@ data class StreamCandidate(
                             lower.contains(".mkv") -> ContainerFormat.MATROSKA
                             lower.contains(".ts") -> ContainerFormat.MPEG_TS
                             lower.contains(".flv") -> ContainerFormat.FLV
-                            else -> ContainerFormat.MP4
+                            lower.contains(".mp4") || lower.contains("videoplayback") -> ContainerFormat.MP4
+                            else -> ContainerFormat.UNKNOWN
                         }
                     }
-                    StreamProtocol.HLS -> ContainerFormat.MPEG_TS
-                    StreamProtocol.DASH -> ContainerFormat.FMP4
                     else -> ContainerFormat.UNKNOWN
                 }
+            }
+
+            val status = if (stream.validationStatus != ValidationStatus.UNCHECKED) {
+                stream.validationStatus
+            } else if (stream.isValidated) {
+                ValidationStatus.IDENTIFIED
+            } else {
+                ValidationStatus.UNCHECKED
             }
 
             return StreamCandidate(
@@ -142,13 +175,16 @@ data class StreamCandidate(
                 protocol = protocol,
                 container = container,
                 mimeType = stream.contentType.ifEmpty { null },
-                requestPolicy = RequestPolicy.fromMap(stream.headers, stream.originalIframeUrl),
+                requestPolicy = stream.requestPolicy,
                 quality = QualityInfo(label = stream.quality),
                 subtitles = stream.subtitles,
                 isDirectVideo = stream.isDirect,
                 providerName = stream.serverName,
                 originalPageUrl = stream.originalIframeUrl,
-                isValidated = stream.isValidated,
+                validationStatus = status,
+                validationReason = stream.validationReason,
+                isValidated = stream.isValidated || status.hasVerifiedMediaEvidence,
+                lastStatusCode = stream.lastStatusCode,
                 score = if (stream.isDirect) 80 else 30,
                 confidence = if (stream.isValidated) 0.9f else 0.5f
             )

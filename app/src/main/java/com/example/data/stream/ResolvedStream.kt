@@ -1,8 +1,10 @@
 package com.example.data.stream
 
 import com.example.data.stream.model.ContainerFormat
+import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamProtocol
 import com.example.data.stream.model.SubtitleTrack
+import com.example.data.stream.model.ValidationStatus
 
 /**
  * Representasi tipe stream media yang didukung pemutar.
@@ -18,8 +20,7 @@ enum class StreamMediaType {
 
 /**
  * Model data stream video terstruktur yang mempertahankan metadata,
- * protocol, container format, dan header request (Referer, Origin, User-Agent, Cookie)
- * untuk mencegah 403 Forbidden dan degradasi container format pada ExoPlayer.
+ * protocol, container format, granular RequestPolicy, serta status bukti validasi.
  */
 data class ResolvedStream(
     val url: String,
@@ -27,13 +28,17 @@ data class ResolvedStream(
     val protocol: StreamProtocol = StreamProtocol.UNKNOWN,
     val container: ContainerFormat = ContainerFormat.UNKNOWN,
     val headers: Map<String, String> = emptyMap(),
+    val requestPolicy: RequestPolicy = RequestPolicy.fromMap(headers),
     val isDirectVideo: Boolean = false,
     val serverName: String = "",
     val originalIframeUrl: String = "",
     val quality: String = "Auto",
     val contentType: String = "",
     val subtitles: List<SubtitleTrack> = emptyList(),
+    val validationStatus: ValidationStatus = ValidationStatus.UNCHECKED,
+    val validationReason: String = "",
     val isValidated: Boolean = false,
+    val lastStatusCode: Int = 0,
     val resolvedTimestamp: Long = System.currentTimeMillis()
 ) {
     val isHls: Boolean
@@ -44,10 +49,9 @@ data class ResolvedStream(
 
     val isProgressive: Boolean
         get() = mediaType == StreamMediaType.PROGRESSIVE || mediaType == StreamMediaType.MP4 ||
-                protocol == StreamProtocol.PROGRESSIVE || container.isDirectVideo
+            protocol == StreamProtocol.PROGRESSIVE || container.isDirectVideo
 
     val isDirect: Boolean
         get() = isDirectVideo || isHls || isDash || isProgressive ||
-                url.lowercase().endsWith(".mp4") || url.lowercase().contains(".mp4?")
+            url.lowercase().endsWith(".mp4") || url.lowercase().contains(".mp4?")
 }
-

@@ -9,9 +9,9 @@ import com.example.data.stream.model.ContainerFormat
 object ContainerSniffer {
 
     /**
-     * Menganalisis potongan bytes awal (header chunk) dan URL untuk menentukan container format nyata.
+     * Mendeteksi container murni dari magic bytes header tanpa mengandalkan ekstensi URL.
      */
-    fun sniff(bytes: ByteArray, url: String = ""): ContainerFormat {
+    fun sniffMagicOnly(bytes: ByteArray, url: String = ""): ContainerFormat {
         val lowerUrl = url.lowercase()
 
         if (bytes.size >= 8) {
@@ -32,7 +32,6 @@ object ContainerSniffer {
                 (bytes[2].toInt() and 0xFF) == 0xDF &&
                 (bytes[3].toInt() and 0xFF) == 0xA3
             ) {
-                // Bedakan WebM vs MKV dari DocType string di dalam EBML header jika terbaca
                 val headerSnippet = String(bytes.take(64).toByteArray(), Charsets.US_ASCII)
                 return if (headerSnippet.contains("webm", ignoreCase = true) || lowerUrl.contains(".webm")) {
                     ContainerFormat.WEBM
@@ -49,13 +48,9 @@ object ContainerSniffer {
             }
         }
 
-        // 4. MPEG-TS: Sync byte 0x47 berulang setiap 188 bytes
-        if (bytes.size >= 188) {
+        // 4. MPEG-TS: Sync byte 0x47 berulang setiap 188 bytes (butuh minimal index 188 -> size > 188)
+        if (bytes.size > 188) {
             if ((bytes[0].toInt() and 0xFF) == 0x47 && (bytes[188].toInt() and 0xFF) == 0x47) {
-                return ContainerFormat.MPEG_TS
-            }
-        } else if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 0x47) {
-            if (lowerUrl.contains(".ts")) {
                 return ContainerFormat.MPEG_TS
             }
         }
@@ -86,7 +81,22 @@ object ContainerSniffer {
             }
         }
 
-        // 8. Fallback heuristic URL extension
+        return ContainerFormat.UNKNOWN
+    }
+
+    /**
+     * Menganalisis potongan bytes awal (header chunk) dan URL untuk menentukan container format nyata.
+     */
+    fun sniff(bytes: ByteArray, url: String = ""): ContainerFormat {
+        val magicDetected = sniffMagicOnly(bytes, url)
+        if (magicDetected != ContainerFormat.UNKNOWN) return magicDetected
+
+        val lowerUrl = url.lowercase()
+        if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 0x47 && lowerUrl.contains(".ts")) {
+            return ContainerFormat.MPEG_TS
+        }
+
+        // Fallback heuristic URL extension
         return when {
             lowerUrl.contains(".mp4") || lowerUrl.contains("videoplayback") -> ContainerFormat.MP4
             lowerUrl.contains(".webm") -> ContainerFormat.WEBM

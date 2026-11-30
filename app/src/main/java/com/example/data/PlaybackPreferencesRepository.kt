@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
 
 data class UserProfile(
@@ -20,7 +22,7 @@ data class PlaybackPreferences(
     val defaultQuality: String = "Auto",
     val autoPlayNext: Boolean = true,
     val hardwareAccel: Boolean = true,
-    val notifyUpdates: Boolean = true,
+    val notifyUpdates: Boolean = false,
     val dataSaver: Boolean = false,
     val subtitleStyle: String = "Kuning Sinematik"
 )
@@ -57,12 +59,6 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("animestream_prefs", Context.MODE_PRIVATE)
 
-    init {
-        if (prefs.contains("bookmarks")) {
-            prefs.edit().remove("bookmarks").apply()
-        }
-    }
-
     private val _userProfile = MutableStateFlow(loadProfile())
     override val userProfile: StateFlow<UserProfile> = _userProfile.asStateFlow()
 
@@ -87,7 +83,7 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
             defaultQuality = prefs.getString("pref_quality", "Auto") ?: "Auto",
             autoPlayNext = prefs.getBoolean("pref_autoplay", true),
             hardwareAccel = prefs.getBoolean("pref_hardware_accel", true),
-            notifyUpdates = prefs.getBoolean("pref_notify", true),
+            notifyUpdates = prefs.getBoolean("pref_notify", false),
             dataSaver = prefs.getBoolean("pref_datasaver", false),
             subtitleStyle = prefs.getString("pref_subtitle", "Kuning Sinematik") ?: "Kuning Sinematik"
         )
@@ -124,10 +120,10 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
 
     override fun saveEpisodeProgress(animeUrl: String, progress: EpisodeProgress) {
         if (progress.episodeUrl.isBlank()) return
-        val epKey = "pos_${progress.episodeUrl.hashCode()}"
+        val epKey = "pos_sha_${sha256Key(progress.episodeUrl)}"
         val editor = prefs.edit().putLong(epKey, progress.positionMs.coerceAtLeast(0L))
         if (animeUrl.isNotBlank()) {
-            val baseKey = "last_ep_${animeUrl.hashCode()}"
+            val baseKey = "last_ep_sha_${sha256Key(animeUrl)}"
             editor
                 .putString("${baseKey}_url", progress.episodeUrl)
                 .putString("${baseKey}_title", progress.episodeTitle)
@@ -140,18 +136,51 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
 
     override fun getLastEpisodeProgress(animeUrl: String): EpisodeProgress? {
         if (animeUrl.isBlank()) return null
-        val baseKey = "last_ep_${animeUrl.hashCode()}"
-        val epUrl = prefs.getString("${baseKey}_url", null) ?: return null
-        val epTitle = prefs.getString("${baseKey}_title", "") ?: ""
-        val pos = prefs.getLong("${baseKey}_pos", 0L)
-        val dur = prefs.getLong("${baseKey}_dur", 0L)
-        val ts = prefs.getLong("${baseKey}_ts", 0L)
-        return EpisodeProgress(epUrl, epTitle, pos, dur, ts)
+        val shaBaseKey = "last_ep_sha_${sha256Key(animeUrl)}"
+        val shaUrl = prefs.getString("${shaBaseKey}_url", null)
+        if (shaUrl != null) {
+            return EpisodeProgress(
+                episodeUrl = shaUrl,
+                episodeTitle = prefs.getString("${shaBaseKey}_title", "") ?: "",
+                positionMs = prefs.getLong("${shaBaseKey}_pos", 0L),
+                durationMs = prefs.getLong("${shaBaseKey}_dur", 0L),
+                updatedAtMs = prefs.getLong("${shaBaseKey}_ts", 0L)
+            )
+        }
+
+        // Legacy hashCode() fallback + idempotent migration
+        val legacyBaseKey = "last_ep_${animeUrl.hashCode()}"
+        val legacyUrl = prefs.getString("${legacyBaseKey}_url", null) ?: return null
+        val legacyProgress = EpisodeProgress(
+            episodeUrl = legacyUrl,
+            episodeTitle = prefs.getString("${legacyBaseKey}_title", "") ?: "",
+            positionMs = prefs.getLong("${legacyBaseKey}_pos", 0L),
+            durationMs = prefs.getLong("${legacyBaseKey}_dur", 0L),
+            updatedAtMs = prefs.getLong("${legacyBaseKey}_ts", 0L)
+        )
+        prefs.edit()
+            .putString("${shaBaseKey}_url", legacyProgress.episodeUrl)
+            .putString("${shaBaseKey}_title", legacyProgress.episodeTitle)
+            .putLong("${shaBaseKey}_pos", legacyProgress.positionMs)
+            .putLong("${shaBaseKey}_dur", legacyProgress.durationMs)
+            .putLong("${shaBaseKey}_ts", legacyProgress.updatedAtMs)
+            .apply()
+        return legacyProgress
     }
 
     override fun getPlaybackPosition(episodeUrl: String): Long {
         if (episodeUrl.isBlank()) return 0L
-        return prefs.getLong("pos_${episodeUrl.hashCode()}", 0L)
+        val shaKey = "pos_sha_${sha256Key(episodeUrl)}"
+        if (prefs.contains(shaKey)) {
+            return prefs.getLong(shaKey, 0L)
+        }
+        val legacyKey = "pos_${episodeUrl.hashCode()}"
+        if (prefs.contains(legacyKey)) {
+            val legacyPos = prefs.getLong(legacyKey, 0L)
+            prefs.edit().putLong(shaKey, legacyPos).apply()
+            return legacyPos
+        }
+        return 0L
     }
 
     override fun addSearchHistory(query: String) {
@@ -180,11 +209,34 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
 
     override suspend fun clearAppCache(): String = withContext(Dispatchers.IO) {
         try {
-            appContext.cacheDir?.deleteRecursively()
-            appContext.externalCacheDir?.deleteRecursively()
+            appContext.cacheDir?.let { clearDirectoryContents(it, preserveNames = setOf("WebView")) }
+            appContext.externalCacheDir?.let { clearDirectoryContents(it, preserveNames = emptySet()) }
         } catch (_: Exception) {
         }
-        "0 KB"
+        calculateCacheSizeLabel()
+    }
+
+    private fun clearDirectoryContents(dir: File, preserveNames: Set<String>) {
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            if (child.name in preserveNames) continue
+            try {
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.delete()
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun sha256Key(raw: String): String {
+        val canonical = raw.trim().substringBefore("#")
+        return MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(24)
     }
 
     private fun formatBytes(bytes: Long): String = when {

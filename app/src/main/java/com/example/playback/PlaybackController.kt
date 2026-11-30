@@ -7,6 +7,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.StreamResolver
+import com.example.data.stream.model.PlaybackDiagnostics
 import com.example.data.stream.model.StreamCandidate
 import com.example.playback.router.PlaybackRouter
 import com.example.ui.PlaybackAction
@@ -22,19 +23,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * State tunggal yang terkoordinasi untuk mengendalikan siklus resolusi,
- * routing (ExoPlayer vs WebView), serta error recovery tanpa race condition dengan Compose lifecycle.
+ * tahap pipeline, routing (ExoPlayer vs WebView), diagnostik tersanitasi, serta error recovery.
  */
 data class PlaybackUiState(
     val activeEmbedUrl: String = "",
     val currentServerName: String = "Server",
     val isResolving: Boolean = false,
+    val pipelineStageLabel: String = "Menyiapkan sumber stream...",
     val activeEngine: PlaybackEngine = PlaybackEngine.EXO,
     val resolvedStream: ResolvedStream? = null,
     val session: PlaybackSession = PlaybackSession(streamUrl = "", serverName = ""),
+    val diagnosticsSummary: String = "",
     val hasPlaybackError: Boolean = false,
     val playbackErrorMessage: String = "",
     val fallbackPreferIframe: Boolean = false
@@ -56,6 +60,8 @@ class PlaybackController(
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
+    private fun monotonicNowMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+
     fun startStream(
         embedUrl: String,
         serverName: String,
@@ -63,11 +69,13 @@ class PlaybackController(
     ) {
         val gen = generationCounter.incrementAndGet()
         activeTask?.cancel()
+        val startNanoMs = monotonicNowMs()
 
         _state.value = PlaybackUiState(
             activeEmbedUrl = embedUrl,
             currentServerName = serverName,
             isResolving = true,
+            pipelineStageLabel = "Mencari sumber video...",
             activeEngine = PlaybackEngine.EXO,
             session = PlaybackSession(
                 streamUrl = embedUrl,
@@ -78,9 +86,11 @@ class PlaybackController(
 
         activeTask = scope.launch {
             try {
+                _state.value = _state.value.copy(pipelineStageLabel = "Memeriksa format stream...")
                 val candidates = StreamResolver.resolveCandidates(context, embedUrl, serverName)
                 if (generationCounter.get() != gen) return@launch
 
+                val resolveDurationMs = (monotonicNowMs() - startNanoMs).coerceAtLeast(0L)
                 val topCandidate = candidates.firstOrNull()
                 val resolved = topCandidate?.toResolvedStream()
                     ?: StreamResolver.resolve(context, embedUrl, serverName)
@@ -88,6 +98,18 @@ class PlaybackController(
 
                 val targetEngine = topCandidate?.let { PlaybackRouter.route(it) }
                     ?: PlaybackRouter.route(resolved)
+
+                val diag = PlaybackDiagnostics(
+                    providerName = serverName,
+                    resolveDurationMs = resolveDurationMs,
+                    candidateCount = candidates.size,
+                    selectedCandidateId = topCandidate?.id.orEmpty(),
+                    protocol = resolved.protocol,
+                    container = resolved.container,
+                    mimeType = resolved.contentType,
+                    activeEngine = targetEngine.name,
+                    httpStatus = resolved.lastStatusCode
+                ).toSummaryString()
 
                 val initialSession = PlaybackSession(
                     streamUrl = embedUrl,
@@ -101,21 +123,28 @@ class PlaybackController(
                 if (targetEngine == PlaybackEngine.EXO) {
                     _state.value = _state.value.copy(
                         isResolving = false,
+                        pipelineStageLabel = "Menyiapkan pemutar...",
                         activeEngine = PlaybackEngine.EXO,
                         resolvedStream = resolved,
                         session = initialSession,
+                        diagnosticsSummary = diag,
                         hasPlaybackError = false,
                         playbackErrorMessage = "",
                         fallbackPreferIframe = false
                     )
-                    playerManager.prepareStream(resolved, playWhenReady = true, startPositionMs = resumePositionMs)
+                    val prepareRes = playerManager.prepareStream(resolved, playWhenReady = true, startPositionMs = resumePositionMs)
+                    if (prepareRes.isFailure) {
+                        handlePrepareFailure(prepareRes.exceptionOrNull(), resumePositionMs)
+                    }
                 } else {
                     playerManager.pause()
                     _state.value = _state.value.copy(
                         isResolving = false,
+                        pipelineStageLabel = "Memutar di WebView Sandbox...",
                         activeEngine = PlaybackEngine.WEBVIEW,
                         resolvedStream = resolved,
                         session = initialSession.switchToWeb(),
+                        diagnosticsSummary = diag,
                         hasPlaybackError = false,
                         playbackErrorMessage = "",
                         fallbackPreferIframe = false
@@ -129,12 +158,57 @@ class PlaybackController(
                 playerManager.pause()
                 _state.value = _state.value.copy(
                     isResolving = false,
+                    pipelineStageLabel = "Beralih ke pemutar web...",
                     activeEngine = PlaybackEngine.WEBVIEW,
                     session = _state.value.session.switchToWeb(),
                     hasPlaybackError = false,
                     fallbackPreferIframe = true
                 )
             }
+        }
+    }
+
+    private fun handlePrepareFailure(cause: Throwable?, resumePositionMs: Long) {
+        val currentState = _state.value
+        val nextCand = currentState.session.nextCandidate
+        if (nextCand != null) {
+            val nextSession = currentState.session.advanceToNextCandidate()
+            val nextStream = nextCand.toResolvedStream()
+            val targetEngine = PlaybackRouter.route(nextCand)
+            if (targetEngine == PlaybackEngine.EXO) {
+                _state.value = currentState.copy(
+                    activeEngine = PlaybackEngine.EXO,
+                    resolvedStream = nextStream,
+                    session = nextSession,
+                    hasPlaybackError = false
+                )
+                val nextPrep = playerManager.prepareCandidate(nextCand, playWhenReady = true, startPositionMs = resumePositionMs)
+                if (nextPrep.isSuccess) return
+            } else {
+                playerManager.pause()
+                _state.value = currentState.copy(
+                    activeEngine = PlaybackEngine.WEBVIEW,
+                    resolvedStream = nextStream,
+                    session = nextSession.switchToWeb(),
+                    hasPlaybackError = false
+                )
+                return
+            }
+        }
+
+        if (currentState.session.canFallbackToWeb) {
+            playerManager.pause()
+            _state.value = currentState.copy(
+                activeEngine = PlaybackEngine.WEBVIEW,
+                session = currentState.session.switchToWeb(),
+                hasPlaybackError = false,
+                fallbackPreferIframe = true
+            )
+        } else {
+            _state.value = currentState.copy(
+                hasPlaybackError = true,
+                playbackErrorMessage = cause?.message ?: "Gagal menyiapkan sumber media di pemutar"
+            )
         }
     }
 
@@ -159,7 +233,10 @@ class PlaybackController(
                         hasPlaybackError = false,
                         playbackErrorMessage = ""
                     )
-                    playerManager.prepareCandidate(action.candidate, playWhenReady = true, startPositionMs = currentPositionMs)
+                    val prep = playerManager.prepareCandidate(action.candidate, playWhenReady = true, startPositionMs = currentPositionMs)
+                    if (prep.isFailure) {
+                        handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
+                    }
                 } else {
                     playerManager.pause()
                     _state.value = currentState.copy(
@@ -177,7 +254,11 @@ class PlaybackController(
                 Log.i(TAG, "Recovery ReResolve: ${action.reason}")
                 activeTask?.cancel()
                 activeTask = scope.launch {
-                    _state.value = currentState.copy(isResolving = true, hasPlaybackError = false)
+                    _state.value = currentState.copy(
+                        isResolving = true,
+                        pipelineStageLabel = "Memperbarui URL stream...",
+                        hasPlaybackError = false
+                    )
                     try {
                         val candidates = StreamResolver.resolveCandidates(
                             context,
@@ -203,7 +284,10 @@ class PlaybackController(
                                 session = updatedSession,
                                 hasPlaybackError = false
                             )
-                            playerManager.prepareStream(fresh, playWhenReady = true, startPositionMs = currentPositionMs)
+                            val prep = playerManager.prepareStream(fresh, playWhenReady = true, startPositionMs = currentPositionMs)
+                            if (prep.isFailure) {
+                                handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
+                            }
                         } else {
                             playerManager.pause()
                             _state.value = _state.value.copy(
@@ -239,7 +323,10 @@ class PlaybackController(
                     delay(action.delayMs)
                     if (generationCounter.get() != gen) return@launch
                     currentState.resolvedStream?.let { stream ->
-                        playerManager.prepareStream(stream, playWhenReady = true, startPositionMs = currentPositionMs)
+                        val prep = playerManager.prepareStream(stream, playWhenReady = true, startPositionMs = currentPositionMs)
+                        if (prep.isFailure) {
+                            handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
+                        }
                     }
                 }
             }

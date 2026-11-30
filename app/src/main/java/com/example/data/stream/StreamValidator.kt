@@ -4,28 +4,28 @@ import android.util.Log
 import com.example.data.stream.detector.ContainerSniffer
 import com.example.data.stream.detector.ProtocolDetector
 import com.example.data.stream.model.ContainerFormat
+import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
+import com.example.data.stream.model.ValidationStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 /**
  * Service Layer multi-stage validator untuk memverifikasi kelayakan stream media (HLS, DASH, MP4, WebM, MKV).
- * Menggunakan pendekatan 8-tahap non-destruktif:
- * 1. URL Sanity
- * 2. HTTP Status & Connection
- * 3. Redirect Tracking
- * 4. Content-Type Inspection
- * 5. Magic Byte / Manifest Signature Detection
- * 6. Protocol Detection
- * 7. Container Sniffing
- * 8. Playability Confidence Scoring
+ * Membedakan status bukti validasi (IDENTIFIED vs REACHABLE vs INCONCLUSIVE vs REJECTED),
+ * menyimpan HTTP status aktual (200/206/403/404), dan menggunakan monotonic cache key (URL + header fingerprint).
  */
 object StreamValidator {
     private const val TAG = "StreamValidator"
+    private const val MAX_PROBE_BYTES = 4096
+    private const val VALID_CACHE_TTL_MS = 60_000L
+    private const val SHORT_CACHE_TTL_MS = 12_000L
 
     private val probeClient = OkHttpClient.Builder()
         .followRedirects(true)
@@ -44,21 +44,38 @@ object StreamValidator {
         UNKNOWN_403
     }
 
-    // In-memory cache untuk mencegah duplicate network probe pada URL yang sama (TTL 60s)
     private data class CacheEntry(
         val result: ValidationResult,
-        val timestamp: Long = System.currentTimeMillis()
+        val expiresAtNanoMs: Long
     )
+
     private val validationCache = java.util.concurrent.ConcurrentHashMap<String, CacheEntry>()
-    private const val CACHE_TTL_MS = 60_000L
+
+    private fun monotonicNowMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+
+    fun clearCache() {
+        validationCache.clear()
+    }
 
     sealed class ValidationResult {
         data class Valid(
+            val statusCode: Int,
             val mediaType: StreamMediaType,
             val contentType: String,
             val protocol: StreamProtocol = StreamProtocol.UNKNOWN,
             val container: ContainerFormat = ContainerFormat.UNKNOWN,
-            val confidence: Float = 0.9f
+            val validationStatus: ValidationStatus = ValidationStatus.IDENTIFIED,
+            val confidence: Float = 0.9f,
+            val reason: String = "Teridentifikasi sebagai media"
+        ) : ValidationResult()
+
+        data class Inconclusive(
+            val statusCode: Int = 0,
+            val reason: String,
+            val protocolHint: StreamProtocol = StreamProtocol.UNKNOWN,
+            val containerHint: ContainerFormat = ContainerFormat.UNKNOWN,
+            val contentType: String = "",
+            val confidence: Float = 0.35f
         ) : ValidationResult()
 
         data class Invalid(
@@ -70,6 +87,21 @@ object StreamValidator {
         ) : ValidationResult()
     }
 
+    internal fun buildCacheKey(url: String, headers: Map<String, String>): String {
+        val canonicalUrl = url.substringBefore("#").trim()
+        val canonicalHeaders = headers.entries
+            .filter { (k, v) ->
+                v.isNotBlank() && !k.equals("Host", ignoreCase = true) && !k.equals("Content-Length", ignoreCase = true)
+            }
+            .sortedBy { it.key.lowercase() }
+            .joinToString("&") { "${it.key.lowercase()}=${it.value.trim()}" }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(canonicalHeaders.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        return "$canonicalUrl|$digest"
+    }
+
     /**
      * Memvalidasi stream URL secara asynchronous dengan header khusus.
      */
@@ -77,7 +109,6 @@ object StreamValidator {
         url: String,
         headers: Map<String, String> = emptyMap()
     ): ValidationResult = withContext(Dispatchers.IO) {
-        // Stage 1: URL sanity
         if (url.isBlank() || (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true))) {
             return@withContext ValidationResult.Invalid(
                 statusCode = 0,
@@ -86,22 +117,22 @@ object StreamValidator {
             )
         }
 
-        // Cache Check (Anti-Duplicate Probe)
-        val cached = validationCache[url]
-        if (cached != null && (System.currentTimeMillis() - cached.timestamp) < CACHE_TTL_MS) {
+        val cacheKey = buildCacheKey(url, headers)
+        val nowMs = monotonicNowMs()
+        val cached = validationCache[cacheKey]
+        if (cached != null && nowMs < cached.expiresAtNanoMs) {
             return@withContext cached.result
         }
 
         try {
             val safeHeaders = headers.filter { (k, _) ->
                 !k.equals("Host", ignoreCase = true) &&
-                !k.equals("Content-Length", ignoreCase = true)
+                    !k.equals("Content-Length", ignoreCase = true)
             }
 
-            // Stage 2: HTTP probe (coba Range probe lebih dulu, bila CDN merespons 416 atau 200 tetap diproses)
             val requestBuilder = Request.Builder()
                 .url(url)
-                .header("Range", "bytes=0-4096")
+                .header("Range", "bytes=0-$MAX_PROBE_BYTES")
 
             safeHeaders.forEach { (k, v) ->
                 if (!k.equals("Range", ignoreCase = true)) {
@@ -109,208 +140,233 @@ object StreamValidator {
                 }
             }
 
-            val response = probeClient.newCall(requestBuilder.build()).execute()
-            response.use { resp ->
-                val code = resp.code
-                val contentType = resp.header("Content-Type", "")?.lowercase() ?: ""
-                val finalUrl = resp.request.url.toString()
-
-                // Stage 3 & Status check
-                if (code == 401 || code == 403) {
-                    val serverHeader = resp.header("Server", "") ?: ""
-                    val cfRay = resp.header("CF-RAY")
-                    val hasReferer = safeHeaders.keys.any { it.equals("Referer", ignoreCase = true) }
-                    val hasOrigin = safeHeaders.keys.any { it.equals("Origin", ignoreCase = true) }
-                    val hasCookie = safeHeaders.keys.any { it.equals("Cookie", ignoreCase = true) }
-
-                    val (forbiddenReason, reasonText) = when {
-                        cfRay != null || serverHeader.contains("cloudflare", ignoreCase = true) ->
-                            ForbiddenReason.WAF_BLOCKED to "Cloudflare WAF / Anti-Bot memblokir akses (HTTP $code)"
-                        !hasReferer ->
-                            ForbiddenReason.REFERER_REQUIRED to "Diperlukan header Referer untuk akses stream (HTTP $code)"
-                        !hasOrigin ->
-                            ForbiddenReason.ORIGIN_REQUIRED to "Diperlukan header Origin untuk akses stream (HTTP $code)"
-                        !hasCookie ->
-                            ForbiddenReason.COOKIE_REQUIRED to "Diperlukan Cookie sesi untuk akses stream (HTTP $code)"
-                        else ->
-                            ForbiddenReason.TOKEN_EXPIRED to "Akses ditolak atau token kedaluwarsa oleh CDN (HTTP $code)"
-                    }
-
-                    Log.w(TAG, "Probe HTTP $code on stream: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)} -> $reasonText")
-                    val res = ValidationResult.Invalid(
-                        statusCode = code,
-                        reason = reasonText,
-                        isTokenExpired = (forbiddenReason == ForbiddenReason.TOKEN_EXPIRED),
-                        forbiddenReason = forbiddenReason
-                    )
-                    validationCache[url] = CacheEntry(res)
-                    return@withContext res
+            probeClient.newCall(requestBuilder.build()).execute().use { resp ->
+                val result = evaluateResponse(url = url, safeHeaders = safeHeaders, resp = resp)
+                val ttl = when (result) {
+                    is ValidationResult.Valid -> VALID_CACHE_TTL_MS
+                    is ValidationResult.Invalid -> if (result.isDeadLink) VALID_CACHE_TTL_MS else SHORT_CACHE_TTL_MS
+                    is ValidationResult.Inconclusive -> SHORT_CACHE_TTL_MS
                 }
-
-                if (code == 404 || code == 410) {
-                    Log.w(TAG, "Probe HTTP $code on stream: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)} (dead stream link)")
-                    val res = ValidationResult.Invalid(
-                        statusCode = code,
-                        reason = "Stream tidak ditemukan di server (HTTP $code)",
-                        isTokenExpired = false,
-                        isDeadLink = true
-                    )
-                    validationCache[url] = CacheEntry(res)
-                    return@withContext res
-                }
-
-                if (code == 429) {
-                    val res = ValidationResult.Invalid(
-                        statusCode = 429,
-                        reason = "Terlalu banyak permintaan (HTTP 429 Rate Limit)",
-                        isTokenExpired = false
-                    )
-                    validationCache[url] = CacheEntry(res)
-                    return@withContext res
-                }
-
-                if (code !in 200..299 && code != 206) {
-                    val res = ValidationResult.Invalid(
-                        statusCode = code,
-                        reason = "Server mengembalikan kode error HTTP $code",
-                        isTokenExpired = false,
-                        isDeadLink = code in 400..499
-                    )
-                    validationCache[url] = CacheEntry(res)
-                    return@withContext res
-                }
-
-                // Stage 4: Content-Type Inspection
-                var protocol = ProtocolDetector.detect(finalUrl, contentType, "")
-
-                // Stage 5: Bounded body sample (maksimal 4096 bytes) - ANTI-OOM Memory Safety
-                val bodyBytes = resp.body?.byteStream()?.use { input ->
-                    val buffer = ByteArray(4096)
-                    var totalRead = 0
-                    while (totalRead < buffer.size) {
-                        val read = input.read(buffer, totalRead, buffer.size - totalRead)
-                        if (read == -1) break
-                        totalRead += read
-                    }
-                    if (totalRead == buffer.size) buffer else buffer.copyOf(totalRead)
-                } ?: byteArrayOf()
-
-                val bodySnippet = if (bodyBytes.isNotEmpty()) {
-                    String(bodyBytes, Charsets.UTF_8).take(2048)
-                } else ""
-
-                // Deteksi jika respon adalah halaman web HTML (Cloudflare challenge, bot block)
-                if (bodySnippet.contains("<!DOCTYPE html", ignoreCase = true) ||
-                    bodySnippet.contains("<html", ignoreCase = true)
-                ) {
-                    Log.w(TAG, "Candidate stream returned HTML web page instead of media: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)}")
-                    val res = ValidationResult.Invalid(
-                        statusCode = code,
-                        reason = "Server mengembalikan halaman web HTML, bukan stream media",
-                        isTokenExpired = false
-                    )
-                    validationCache[url] = CacheEntry(res)
-                    return@withContext res
-                }
-
-                // Stage 6: Protocol detection dari manifest signature
-                if (protocol == StreamProtocol.UNKNOWN || protocol == StreamProtocol.PROGRESSIVE) {
-                    val detectedFromSample = ProtocolDetector.detect(finalUrl, contentType, bodySnippet)
-                    if (detectedFromSample != StreamProtocol.UNKNOWN) {
-                        protocol = detectedFromSample
-                    }
-                }
-
-                // Stage 7: Container sniffing
-                val container = ContainerSniffer.sniff(bodyBytes, finalUrl)
-
-                // Stage 8: Confidence & mapping
-                val mappedMediaType = when (protocol) {
-                    StreamProtocol.HLS -> StreamMediaType.HLS
-                    StreamProtocol.DASH -> StreamMediaType.DASH
-                    StreamProtocol.PROGRESSIVE -> StreamMediaType.PROGRESSIVE
-                    else -> {
-                        if (container.isDirectVideo) StreamMediaType.PROGRESSIVE else StreamMediaType.UNKNOWN
-                    }
-                }
-
-                val res = ValidationResult.Valid(
-                    mediaType = mappedMediaType,
-                    contentType = contentType.ifEmpty { container.defaultMime },
-                    protocol = protocol,
-                    container = container,
-                    confidence = 0.95f
-                )
-                validationCache[url] = CacheEntry(res)
-                return@withContext res
+                validationCache[cacheKey] = CacheEntry(result, monotonicNowMs() + ttl)
+                return@withContext result
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "Stream probe error for ${com.example.data.BaseAnimestreamScraper.redactForLog(url)}: ${e.message}")
-            // Fallback gracefully bila probe jaringan timeout tapi ekstensi URL jelas
-            val lower = url.lowercase()
-            val fallbackRes = when {
-                lower.contains(".m3u8") -> ValidationResult.Valid(
-                    mediaType = StreamMediaType.HLS,
-                    contentType = "application/vnd.apple.mpegurl",
-                    protocol = StreamProtocol.HLS,
-                    container = ContainerFormat.MPEG_TS,
-                    confidence = 0.6f
+            val urlProtocol = ProtocolDetector.detect(url, "", "")
+            val hintContainer = ContainerSniffer.sniff(byteArrayOf(), url)
+            val fallbackRes = if (urlProtocol != StreamProtocol.UNKNOWN && urlProtocol != StreamProtocol.WEB_EMBED) {
+                ValidationResult.Inconclusive(
+                    statusCode = 0,
+                    reason = "Probe jaringan gagal (${e.message ?: "timeout"}), petunjuk ekstensi URL dipertahankan tanpa status tervalidasi",
+                    protocolHint = urlProtocol,
+                    containerHint = hintContainer,
+                    confidence = 0.35f
                 )
-                lower.contains(".mpd") -> ValidationResult.Valid(
-                    mediaType = StreamMediaType.DASH,
-                    contentType = "application/dash+xml",
-                    protocol = StreamProtocol.DASH,
-                    container = ContainerFormat.FMP4,
-                    confidence = 0.6f
-                )
-                lower.endsWith(".mp4") || lower.contains(".mp4?") -> ValidationResult.Valid(
-                    mediaType = StreamMediaType.PROGRESSIVE,
-                    contentType = "video/mp4",
-                    protocol = StreamProtocol.PROGRESSIVE,
-                    container = ContainerFormat.MP4,
-                    confidence = 0.6f
-                )
-                lower.endsWith(".webm") || lower.contains(".webm?") -> ValidationResult.Valid(
-                    mediaType = StreamMediaType.PROGRESSIVE,
-                    contentType = "video/webm",
-                    protocol = StreamProtocol.PROGRESSIVE,
-                    container = ContainerFormat.WEBM,
-                    confidence = 0.6f
-                )
-                lower.endsWith(".mkv") || lower.contains(".mkv?") -> ValidationResult.Valid(
-                    mediaType = StreamMediaType.PROGRESSIVE,
-                    contentType = "video/x-matroska",
-                    protocol = StreamProtocol.PROGRESSIVE,
-                    container = ContainerFormat.MATROSKA,
-                    confidence = 0.6f
-                )
-                else -> ValidationResult.Invalid(
+            } else {
+                ValidationResult.Invalid(
                     statusCode = 0,
                     reason = "Probe jaringan gagal: ${e.message}",
                     isTokenExpired = false
                 )
             }
+            validationCache[cacheKey] = CacheEntry(fallbackRes, monotonicNowMs() + SHORT_CACHE_TTL_MS)
             return@withContext fallbackRes
         }
     }
 
+    internal fun evaluateResponse(
+        url: String,
+        safeHeaders: Map<String, String>,
+        resp: okhttp3.Response
+    ): ValidationResult {
+        val code = resp.code
+        val contentType = resp.header("Content-Type", "")?.lowercase()?.trim() ?: ""
+        val finalUrl = resp.request.url.toString()
+
+        if (code == 401 || code == 403) {
+            val serverHeader = resp.header("Server", "") ?: ""
+            val cfRay = resp.header("CF-RAY")
+            val hasReferer = safeHeaders.keys.any { it.equals("Referer", ignoreCase = true) }
+            val hasTokenParam = Regex("([?&](?:token|sig|signature|expires|auth|tkn)=)", RegexOption.IGNORE_CASE).containsMatchIn(url)
+
+            val (forbiddenReason, reasonText) = when {
+                cfRay != null || serverHeader.contains("cloudflare", ignoreCase = true) ->
+                    ForbiddenReason.WAF_BLOCKED to "Akses diblokir proteksi WAF / Cloudflare (HTTP $code)"
+                hasTokenParam && hasReferer ->
+                    ForbiddenReason.TOKEN_EXPIRED to "Token URL kemungkinan kedaluwarsa atau ditolak CDN (HTTP $code)"
+                else ->
+                    ForbiddenReason.UNKNOWN_403 to "Server menolak akses langsung (HTTP $code; kemungkinan butuh header/cookie/token sesi)"
+            }
+
+            Log.w(TAG, "Probe HTTP $code on stream: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)} -> $reasonText")
+            return ValidationResult.Invalid(
+                statusCode = code,
+                reason = reasonText,
+                isTokenExpired = (forbiddenReason == ForbiddenReason.TOKEN_EXPIRED),
+                forbiddenReason = forbiddenReason
+            )
+        }
+
+        if (code == 404 || code == 410) {
+            Log.w(TAG, "Probe HTTP $code on stream: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)} (dead stream link)")
+            return ValidationResult.Invalid(
+                statusCode = code,
+                reason = "Stream tidak ditemukan di server (HTTP $code)",
+                isTokenExpired = false,
+                isDeadLink = true
+            )
+        }
+
+        if (code == 429) {
+            return ValidationResult.Invalid(
+                statusCode = 429,
+                reason = "Terlalu banyak permintaan (HTTP 429 Rate Limit)",
+                isTokenExpired = false
+            )
+        }
+
+        if (code !in 200..299 && code != 206) {
+            return ValidationResult.Invalid(
+                statusCode = code,
+                reason = "Server mengembalikan kode error HTTP $code",
+                isTokenExpired = false,
+                isDeadLink = code in 400..499
+            )
+        }
+
+        if (code == 204) {
+            return ValidationResult.Invalid(
+                statusCode = 204,
+                reason = "Server mengembalikan HTTP 204 No Content (body kosong)",
+                isTokenExpired = false,
+                isDeadLink = false
+            )
+        }
+
+        // Bounded body sample (maksimal 4096 bytes)
+        val bodyBytes = resp.body?.byteStream()?.use { input ->
+            val buffer = ByteArray(MAX_PROBE_BYTES)
+            var totalRead = 0
+            while (totalRead < buffer.size) {
+                val read = input.read(buffer, totalRead, buffer.size - totalRead)
+                if (read == -1) break
+                totalRead += read
+            }
+            if (totalRead == buffer.size) buffer else buffer.copyOf(totalRead)
+        } ?: byteArrayOf()
+
+        if (bodyBytes.isEmpty()) {
+            return ValidationResult.Inconclusive(
+                statusCode = code,
+                reason = "Respons HTTP $code tidak memiliki isi body untuk verifikasi format",
+                protocolHint = ProtocolDetector.detect(finalUrl, contentType, ""),
+                containerHint = ContainerFormat.UNKNOWN,
+                contentType = contentType,
+                confidence = 0.25f
+            )
+        }
+
+        val bodySnippet = String(bodyBytes, Charsets.UTF_8).take(2048)
+
+        if (bodySnippet.contains("<!DOCTYPE html", ignoreCase = true) ||
+            bodySnippet.contains("<html", ignoreCase = true) ||
+            contentType.contains("text/html")
+        ) {
+            Log.w(TAG, "Candidate stream returned HTML web page instead of media: ${com.example.data.BaseAnimestreamScraper.redactForLog(url)}")
+            return ValidationResult.Invalid(
+                statusCode = code,
+                reason = "Server mengembalikan halaman web HTML, bukan stream media",
+                isTokenExpired = false
+            )
+        }
+
+        val sampleProtocol = ProtocolDetector.detect(finalUrl, contentType, bodySnippet)
+        val magicContainer = if (bodyBytes.size >= 2) ContainerSniffer.sniffMagicOnly(bodyBytes, finalUrl) else ContainerFormat.UNKNOWN
+        val binaryContainer = if (magicContainer != ContainerFormat.UNKNOWN) magicContainer else ContainerSniffer.sniff(bodyBytes, finalUrl)
+
+        val hasManifestEvidence = bodySnippet.contains("#EXTM3U") ||
+            bodySnippet.contains("<MPD", ignoreCase = true) ||
+            bodySnippet.contains("<SmoothStreamingMedia", ignoreCase = true)
+
+        val hasMediaMime = contentType.contains("mpegurl") ||
+            contentType.contains("dash+xml") ||
+            contentType.startsWith("video/")
+
+        val hasBinaryMagicEvidence = magicContainer != ContainerFormat.UNKNOWN &&
+            !(contentType == "application/octet-stream" && !magicContainer.isDirectVideo)
+
+        if (!hasManifestEvidence && !hasMediaMime && !hasBinaryMagicEvidence) {
+            return ValidationResult.Inconclusive(
+                statusCode = code,
+                reason = "Respons HTTP $code ($contentType) belum cukup membuktikan format stream media",
+                protocolHint = sampleProtocol,
+                containerHint = binaryContainer,
+                contentType = contentType,
+                confidence = 0.35f
+            )
+        }
+
+        val effectiveProtocol = if (sampleProtocol != StreamProtocol.UNKNOWN) {
+            sampleProtocol
+        } else if (binaryContainer.isDirectVideo) {
+            StreamProtocol.PROGRESSIVE
+        } else {
+            StreamProtocol.UNKNOWN
+        }
+
+        val mappedMediaType = when (effectiveProtocol) {
+            StreamProtocol.HLS -> StreamMediaType.HLS
+            StreamProtocol.DASH -> StreamMediaType.DASH
+            StreamProtocol.PROGRESSIVE -> StreamMediaType.PROGRESSIVE
+            else -> if (binaryContainer.isDirectVideo) StreamMediaType.PROGRESSIVE else StreamMediaType.UNKNOWN
+        }
+
+        return ValidationResult.Valid(
+            statusCode = code,
+            mediaType = mappedMediaType,
+            contentType = contentType.ifEmpty { binaryContainer.defaultMime },
+            protocol = effectiveProtocol,
+            container = binaryContainer,
+            validationStatus = ValidationStatus.IDENTIFIED,
+            confidence = if (hasManifestEvidence || binaryContainer.isDirectVideo) 0.95f else 0.8f,
+            reason = "Teridentifikasi via HTTP $code ($effectiveProtocol / $binaryContainer)"
+        )
+    }
+
     /**
-     * Memvalidasi objek StreamCandidate secara menyeluruh.
+     * Memvalidasi objek StreamCandidate secara menyeluruh dengan isolasi origin header.
      */
     suspend fun validateCandidate(candidate: StreamCandidate): StreamCandidate {
-        val result = validateStream(candidate.url, candidate.requestPolicy.toSafeHeaderMap())
-        return when (result) {
+        val headers = candidate.requestPolicy.headersForRequest(
+            targetUrl = candidate.url,
+            isManifest = candidate.protocol == StreamProtocol.HLS || candidate.protocol == StreamProtocol.DASH
+        )
+        return when (val result = validateStream(candidate.url, headers)) {
             is ValidationResult.Valid -> candidate.copy(
                 protocol = if (candidate.protocol == StreamProtocol.UNKNOWN) result.protocol else candidate.protocol,
                 container = if (candidate.container == ContainerFormat.UNKNOWN) result.container else candidate.container,
-                mimeType = result.contentType,
+                mimeType = result.contentType.ifBlank { candidate.mimeType },
+                validationStatus = result.validationStatus,
+                validationReason = result.reason,
                 isValidated = true,
                 confidence = result.confidence,
-                lastStatusCode = 200
+                lastStatusCode = result.statusCode
+            )
+            is ValidationResult.Inconclusive -> candidate.copy(
+                protocol = if (candidate.protocol == StreamProtocol.UNKNOWN) result.protocolHint else candidate.protocol,
+                container = if (candidate.container == ContainerFormat.UNKNOWN) result.containerHint else candidate.container,
+                mimeType = result.contentType.ifBlank { candidate.mimeType },
+                validationStatus = ValidationStatus.INCONCLUSIVE,
+                validationReason = result.reason,
+                isValidated = false,
+                confidence = result.confidence,
+                lastStatusCode = result.statusCode
             )
             is ValidationResult.Invalid -> candidate.copy(
+                validationStatus = ValidationStatus.REJECTED,
+                validationReason = result.reason,
                 isValidated = false,
                 confidence = 0.1f,
                 lastStatusCode = result.statusCode

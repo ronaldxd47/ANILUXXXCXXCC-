@@ -96,6 +96,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         observeUserLibrary()
         startPeriodicFeedSync()
         fetchScheduleData(forceRefresh = false)
+        if (playbackPreferences.value.notifyUpdates && ReleaseNotificationManager.hasNotificationPermission(application)) {
+            ReleaseNotificationManager.schedule(application)
+        }
     }
 
     private fun observeUserLibrary() {
@@ -379,7 +382,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setNotifyUpdates(enabled: Boolean) {
-        preferencesRepository.updatePlaybackPreferences { it.copy(notifyUpdates = enabled) }
+        val app = getApplication<Application>()
+        val allowed = if (enabled) ReleaseNotificationManager.hasNotificationPermission(app) else false
+        val effective = enabled && allowed
+        preferencesRepository.updatePlaybackPreferences { it.copy(notifyUpdates = effective) }
+        if (effective) {
+            ReleaseNotificationManager.schedule(app)
+        } else {
+            ReleaseNotificationManager.cancel(app)
+        }
     }
 
     fun setDataSaver(enabled: Boolean) {
