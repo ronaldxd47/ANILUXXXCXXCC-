@@ -19,15 +19,24 @@ import com.example.data.LocalPreferencesRepository
 import com.example.data.ReleaseNotificationManager
 import com.example.data.ScrapedAnime
 import com.example.data.UserLibraryRepository
+import com.example.data.stream.ResolvedStream
+import com.example.data.stream.StreamMediaType
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
+import com.example.data.stream.model.SubtitleTrack
 import com.example.playback.PlaybackController
+import com.example.playback.PlayerSubtitleTrack
+import com.example.playback.PlayerTrackHelper
 import com.example.ui.AnimeViewModel
 import com.example.ui.PlaybackEngine
 import com.example.ui.PlayerManager
 import com.example.ui.player.controls.AutoPlayCountdownOverlay
 import com.example.ui.player.controls.PlaybackErrorOverlay
+import com.example.ui.player.controls.PlayerSettingsDialog
 import com.example.ui.player.controls.ResolvingOverlay
+import com.example.ui.player.web.WebPlayerCrashOverlay
+import com.example.ui.player.web.WebPlayerSandboxPolicy
+import com.example.ui.player.web.WebPlayerTopBar
 import com.example.ui.screens.ProfileScreen
 import com.example.ui.theme.MyApplicationTheme
 import kotlinx.coroutines.CoroutineScope
@@ -318,5 +327,362 @@ class PlaybackControllerAndUiTest {
         composeTestRule.onNodeWithTag("profile_clear_cache_btn")
             .performScrollTo()
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun `test player track helper builds media item with subtitles and normalizes quality`() {
+        assertEquals("1080p", PlayerTrackHelper.normalizeQualityLabel("Full HD 1080"))
+        assertEquals("Auto", PlayerTrackHelper.normalizeQualityLabel("Best"))
+
+        val stream = ResolvedStream(
+            url = "https://cdn.example.com/episode.m3u8?token=SECRET123",
+            mediaType = StreamMediaType.HLS,
+            protocol = StreamProtocol.HLS,
+            subtitles = listOf(
+                SubtitleTrack(
+                    url = "https://cdn.example.com/subs/id.srt",
+                    language = "id",
+                    label = "Indonesia"
+                )
+            )
+        )
+        val item = PlayerTrackHelper.buildMediaItem(stream)
+        assertEquals("application/x-mpegURL", item.localConfiguration?.mimeType)
+        assertEquals(1, item.localConfiguration?.subtitleConfigurations?.size)
+        assertEquals("Indonesia", item.localConfiguration?.subtitleConfigurations?.first()?.label)
+        assertTrue(PlayerTrackHelper.redactUrl(stream.url).contains("token=REDACTED"))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val playerManager = PlayerManager.getInstance(context)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val controller = PlaybackController(context, playerManager, scope)
+            controller.dispose()
+            assertFalse(controller.state.value.isResolving)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `test player settings dialog allows selecting speed, quality, and subtitle tracks`() {
+        var selectedSpeed = 1.0f
+        var selectedQuality = "Auto"
+        var selectedSub: String? = "0_0"
+
+        val subs = listOf(
+            PlayerSubtitleTrack(
+                id = "0_0",
+                label = "Indonesia",
+                language = "id",
+                groupIndex = 0,
+                trackIndex = 0,
+                isSelected = true
+            ),
+            PlayerSubtitleTrack(
+                id = "0_1",
+                label = "English",
+                language = "en",
+                groupIndex = 0,
+                trackIndex = 1,
+                isSelected = false
+            )
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                PlayerSettingsDialog(
+                    playbackSpeed = selectedSpeed,
+                    currentQuality = selectedQuality,
+                    availableQualities = listOf("Auto", "1080p", "720p"),
+                    availableSubtitles = subs,
+                    selectedSubtitleId = selectedSub,
+                    subtitlesDisabled = false,
+                    onSpeedSelected = { selectedSpeed = it },
+                    onQualitySelected = { selectedQuality = it },
+                    onSubtitleSelected = { selectedSub = it },
+                    onDismissRequest = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("speed_option_1.5").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("quality_option_720p").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("subtitle_option_0_1").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(1.5f, selectedSpeed, 0.01f)
+        assertEquals("720p", selectedQuality)
+        assertEquals("0_1", selectedSub)
+
+        composeTestRule.onNodeWithTag("subtitle_option_off").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(null, selectedSub)
+    }
+
+    @Test
+    fun `test web player sandbox policy enforces http allowlist, blocks ads, and strips sensitive HLS headers`() {
+        assertTrue(WebPlayerSandboxPolicy.isAllowedNavigationUrl("https://cdn.example.com/embed/1"))
+        assertFalse(WebPlayerSandboxPolicy.isAllowedNavigationUrl("javascript:alert(1)"))
+        assertFalse(WebPlayerSandboxPolicy.isAllowedNavigationUrl("intent://scan/#Intent"))
+        assertFalse(WebPlayerSandboxPolicy.isAllowedNavigationUrl("file:///etc/passwd"))
+
+        assertTrue(
+            WebPlayerSandboxPolicy.isAdOrTrackerUrl(
+                "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+                primaryHost = "cdn.example.com"
+            )
+        )
+        assertFalse(
+            WebPlayerSandboxPolicy.isAdOrTrackerUrl(
+                "https://cdn.example.com/hls/segment01.ts",
+                primaryHost = "cdn.example.com"
+            )
+        )
+
+        val hlsHeaders = WebPlayerSandboxPolicy.sanitizeHlsXhrHeaders(
+            mapOf(
+                "Cookie" to "session=secret",
+                "Authorization" to "Bearer secret",
+                "Referer" to "https://embed.example.com/",
+                "X-Stream-Token" to "ok-token"
+            )
+        )
+        assertFalse(hlsHeaders.containsKey("Cookie"))
+        assertFalse(hlsHeaders.containsKey("Authorization"))
+        assertFalse(hlsHeaders.containsKey("Referer"))
+        assertEquals("ok-token", hlsHeaders["X-Stream-Token"])
+
+        val html = WebPlayerSandboxPolicy.buildHlsPlayerHtml(
+            "https://cdn.example.com/master.m3u8",
+            mapOf("Cookie" to "secret", "X-Custom" to "val")
+        )
+        assertTrue(html.contains("file:///android_asset/hls.min.js"))
+        assertFalse(html.contains("cdn.jsdelivr.net"))
+        assertFalse(html.contains("secret"))
+    }
+
+    @Test
+    fun `test web player overlays expose accessible switch, reload, and crash recovery actions`() {
+        var exoClicks = 0
+        var reloadClicks = 0
+        var crashReloadClicks = 0
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                androidx.compose.foundation.layout.Box {
+                    WebPlayerTopBar(
+                        isFullscreen = false,
+                        onBack = {},
+                        onSwitchToExo = { exoClicks++ },
+                        onReload = { reloadClicks++ },
+                        onOpenServerSelector = {},
+                        onToggleFullscreen = {}
+                    )
+                    WebPlayerCrashOverlay(
+                        onReloadWeb = { crashReloadClicks++ },
+                        onSwitchToExo = { exoClicks++ }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("web_player_crash_reload_btn").performClick()
+        composeTestRule.onNodeWithTag("web_player_crash_exo_btn").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals(1, crashReloadClicks)
+        assertEquals(1, exoClicks)
+    }
+
+    @Test
+    fun `test nested HTTP error unwrapping, blank embed fast-fail, and aspect ratio controls`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val playerManager = PlayerManager.getInstance(context)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            // 1. Blank embed fast-fail
+            val controller = PlaybackController(context, playerManager, scope)
+            controller.startStream(embedUrl = "   ", serverName = "Mirror 1")
+            assertFalse(controller.state.value.isResolving)
+            assertTrue(controller.state.value.hasPlaybackError)
+
+            // 2. Nested HTTP 404 inside wrapper IOException unwraps to FallbackToWeb / FatalError
+            val dataSpec = androidx.media3.datasource.DataSpec(android.net.Uri.parse("https://cdn.example.com/v.mp4"))
+            val http404 = androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException(
+                404,
+                "Not Found",
+                null,
+                emptyMap(),
+                dataSpec,
+                ByteArray(0)
+            )
+            val wrappedError = PlaybackException(
+                "Source error",
+                IOException("Wrapper stream failure", http404),
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+            )
+            val action = com.example.ui.PlaybackErrorClassifier.classify(
+                error = wrappedError,
+                session = com.example.ui.PlaybackSession(
+                    streamUrl = "https://embed.example.com/1",
+                    serverName = "Mirror 1"
+                )
+            )
+            assertTrue(
+                "Expected FallbackToWeb on nested HTTP 404, got $action",
+                action is com.example.ui.PlaybackAction.FallbackToWeb
+            )
+        } finally {
+            scope.cancel()
+        }
+
+        // 3. PlayerDeviceControlHelper aspect cycle
+        val m1 = com.example.playback.PlayerDeviceControlHelper.nextResizeMode(
+            androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+        )
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM, m1)
+        val m2 = com.example.playback.PlayerDeviceControlHelper.nextResizeMode(m1)
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL, m2)
+        val m3 = com.example.playback.PlayerDeviceControlHelper.nextResizeMode(m2)
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT, m3)
+
+        // 4. PlayerSettingsDialog aspect ratio & PlayerControlsOverlay quick CC button
+        var selectedResizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+        var ccToggles = 0
+        val showSettings = androidx.compose.runtime.mutableStateOf(true)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                if (showSettings.value) {
+                    PlayerSettingsDialog(
+                        playbackSpeed = 1.0f,
+                        currentQuality = "Auto",
+                        resizeMode = selectedResizeMode,
+                        currentServerName = "Blogger",
+                        actualResolution = "1080p",
+                        onSpeedSelected = {},
+                        onQualitySelected = {},
+                        onAspectRatioSelected = { selectedResizeMode = it },
+                        onDismissRequest = {}
+                    )
+                } else {
+                    com.example.ui.player.controls.PlayerControlsOverlay(
+                        title = "Episode 10",
+                        isPlaying = true,
+                        currentPosition = 30_000L,
+                        bufferedPosition = 90_000L,
+                        duration = 600_000L,
+                        playbackSpeed = 1.0f,
+                        bandwidthSpeedText = "4.8 Mbps",
+                        actualResolution = "1080p",
+                        hasSubtitles = true,
+                        subtitlesEnabled = true,
+                        currentServerName = "Blogger",
+                        resizeMode = selectedResizeMode,
+                        isLocked = false,
+                        isFullscreen = false,
+                        batteryLevel = 80,
+                        currentTimeString = "19:30",
+                        currentEpisodeIndex = 0,
+                        totalEpisodes = 12,
+                        onPlayPauseToggle = {},
+                        onSeek = {},
+                        onRewind10 = {},
+                        onForward10 = {},
+                        onToggleSubtitle = { ccToggles++ },
+                        onEpisodeChange = {},
+                        onPlaybackSpeedCycle = {},
+                        onLockToggle = {},
+                        onSettingsClick = {},
+                        onServerSelectorClick = {},
+                        onSwitchToWeb = {},
+                        onToggleAspectRatio = {},
+                        onToggleFullscreen = {},
+                        onBack = {},
+                        onDismissControls = {}
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("aspect_option_zoom").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM, selectedResizeMode)
+
+        showSettings.value = false
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("1080p").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("player_subtitle_btn").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(1, ccToggles)
+
+        // 5. EpisodePlaybackChapters metadata & heuristic fallback
+        val fallbackChapters = com.example.playback.EpisodePlaybackChapters()
+        val heuristicIntro = fallbackChapters.activeSkippableSegment(positionMs = 15_000L, durationMs = 1_400_000L)
+        assertEquals(com.example.playback.ChapterSegmentType.INTRO, heuristicIntro?.type)
+        assertEquals(100_000L, heuristicIntro?.endMs)
+
+        val backendChapters = com.example.playback.EpisodePlaybackChapters(
+            markers = listOf(
+                com.example.playback.EpisodeChapterMarker(
+                    title = "Lagu Pembuka",
+                    startMs = 60_000L,
+                    endMs = 150_000L,
+                    type = com.example.playback.ChapterSegmentType.INTRO
+                )
+            )
+        )
+        assertEquals(null, backendChapters.activeSkippableSegment(positionMs = 10_000L, durationMs = 1_400_000L))
+        val explicitIntro = backendChapters.activeSkippableSegment(positionMs = 90_000L, durationMs = 1_400_000L)
+        assertEquals("Lewati Intro", explicitIntro?.skipActionLabel())
+        assertEquals(150_000L, explicitIntro?.endMs)
+    }
+
+    @Test
+    fun `test chapter metadata repository cleans titles, extracts episode numbers, and parses AniSkip JSON`() {
+        val repo = com.example.data.NetworkChapterMetadataRepository()
+
+        assertEquals(
+            "Sousou no Frieren",
+            repo.cleanSearchTitle("Sousou no Frieren Episode 14 Subtitle Indonesia")
+        )
+        assertEquals(
+            "Solo Leveling Season 2",
+            repo.cleanSearchTitle("[Batch] Solo Leveling Season 2 Ep 05 Sub Indo")
+        )
+        assertEquals(
+            14,
+            repo.extractEpisodeNumber("Sousou no Frieren Episode 14 Subtitle Indonesia", "https://example.com/ep-14/")
+        )
+        assertEquals(
+            8,
+            repo.extractEpisodeNumber("Special Video", "https://example.com/renegade-episode-8/")
+        )
+
+        val jikanJson = """{"data":[{"mal_id":52991,"title":"Sousou no Frieren"}]}"""
+        assertEquals(52991, repo.parseJikanMalId(jikanJson))
+        assertEquals(null, repo.parseJikanMalId("""{"data":[]}"""))
+
+        val aniSkipJson = """
+            {
+              "found": true,
+              "results": [
+                {"skipType":"ed","interval":{"startTime":1320.5,"endTime":1410.0}},
+                {"skipType":"op","interval":{"startTime":45.0,"endTime":135.0}},
+                {"skipType":"recap","interval":{"startTime":0.0,"endTime":30.0}}
+              ]
+            }
+        """.trimIndent()
+        val parsed = repo.parseAniSkipChapters(aniSkipJson)
+        assertEquals(3, parsed.markers.size)
+        assertEquals(com.example.playback.ChapterSegmentType.RECAP, parsed.markers[0].type)
+        assertEquals(com.example.playback.ChapterSegmentType.INTRO, parsed.markers[1].type)
+        assertEquals(45_000L, parsed.markers[1].startMs)
+        assertEquals(135_000L, parsed.markers[1].endMs)
+        assertEquals(com.example.playback.ChapterSegmentType.OUTRO, parsed.markers[2].type)
     }
 }

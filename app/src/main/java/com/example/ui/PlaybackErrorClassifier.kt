@@ -5,10 +5,13 @@ import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 /**
  * Classifier cerdas untuk menganalisis error pemutar Media3 / ExoPlayer
- * dan menentukan tindakan pemulihan yang tepat (NextCandidate, Re-resolve, Retry, Fallback, atau Fatal Error).
+ * (termasuk unwrapping rantai cause bersarang) dan menentukan tindakan pemulihan yang tepat.
  */
 @OptIn(UnstableApi::class)
 object PlaybackErrorClassifier {
@@ -20,19 +23,18 @@ object PlaybackErrorClassifier {
     ): PlaybackAction {
         Log.w(TAG, "Classifying PlaybackException: code=${error.errorCodeName} (${error.errorCode}), msg=${error.message}")
 
-        val cause = error.cause
-        val causeMsg = cause?.message ?: ""
+        val causeChain = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
+        val combinedMessages = causeChain.mapNotNull { it.message }.joinToString(" | ")
 
-        // 1. HTTP Status Inspection (401 / 403 / 404 / 429) & Cleartext HTTP
-        var httpCode: Int? = null
-        if (cause is HttpDataSource.InvalidResponseCodeException) {
-            httpCode = cause.responseCode
-        }
+        // 1. Inspeksi HTTP Status (401 / 403 / 404 / 410 / 429 / 5xx) & Cleartext HTTP pada seluruh rantai cause
+        val httpCode = causeChain.filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()?.responseCode
 
-        if (error.errorCode == PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ||
-            cause is HttpDataSource.CleartextNotPermittedException ||
-            causeMsg.contains("Cleartext HTTP traffic", ignoreCase = true)
-        ) {
+        val isCleartext = error.errorCode == PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ||
+            causeChain.any { it is HttpDataSource.CleartextNotPermittedException } ||
+            combinedMessages.contains("Cleartext HTTP traffic", ignoreCase = true)
+
+        if (isCleartext) {
             val nextCand = session.nextCandidate
             return if (nextCand != null && nextCand.url.startsWith("https://")) {
                 Log.i(TAG, "Cleartext HTTP error, switching to HTTPS candidate: ${PlayerManager.redactUrl(nextCand.url)}")
@@ -86,14 +88,27 @@ object PlaybackErrorClassifier {
             }
         }
 
-        // 2. Manifest & Container Corrupted / Unsupported
+        // 2. SSL / Certificate Handshake Error
+        if (causeChain.any { it is SSLHandshakeException }) {
+            val nextCand = session.nextCandidate
+            return if (nextCand != null) {
+                PlaybackAction.NextCandidate(nextCand, "Sertifikat server bermasalah, mencoba sumber lain...")
+            } else if (session.canFallbackToWeb) {
+                PlaybackAction.FallbackToWeb("Kendala koneksi SSL pada stream langsung, beralih ke pemutar web...")
+            } else {
+                PlaybackAction.FatalError("Koneksi SSL ke server video gagal")
+            }
+        }
+
+        // 3. Manifest & Container Corrupted / Unsupported
         if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
-            causeMsg.contains("Cannot find sync byte", ignoreCase = true) ||
-            causeMsg.contains("Input does not start with the #EXTM3U", ignoreCase = true) ||
-            causeMsg.contains("None of the available extractors", ignoreCase = true)
+            combinedMessages.contains("Cannot find sync byte", ignoreCase = true) ||
+            combinedMessages.contains("Input does not start with the #EXTM3U", ignoreCase = true) ||
+            combinedMessages.contains("None of the available extractors", ignoreCase = true) ||
+            combinedMessages.contains("UnrecognizedInputFormatException", ignoreCase = true)
         ) {
             val nextCand = session.nextCandidate
             return if (nextCand != null) {
@@ -107,9 +122,11 @@ object PlaybackErrorClassifier {
             }
         }
 
-        // 3. Decoder Failure
+        // 4. Decoder / AudioTrack Failure
         if (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
         ) {
             val nextCand = session.nextCandidate
             return if (nextCand != null) {
@@ -117,11 +134,11 @@ object PlaybackErrorClassifier {
             } else if (session.canFallbackToWeb) {
                 PlaybackAction.FallbackToWeb("Codec perangkat tidak kompatibel, beralih ke web player...")
             } else {
-                PlaybackAction.FatalError("Codec video perangkat tidak kompatibel")
+                PlaybackAction.FatalError("Codec video/audio perangkat tidak kompatibel")
             }
         }
 
-        // 4. Behind Live Window / Seek range error
+        // 5. Behind Live Window / Seek range error
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
         ) {
@@ -132,10 +149,11 @@ object PlaybackErrorClassifier {
             }
         }
 
-        // 5. Network Timeout / Connection Failed
+        // 6. Network Timeout / Connection Failed
         if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            causeChain.any { it is SocketTimeoutException || it is UnknownHostException }
         ) {
             val nextCand = session.nextCandidate
             return if (session.canRetryExo) {
@@ -149,7 +167,7 @@ object PlaybackErrorClassifier {
             }
         }
 
-        // 6. Generic Fallback
+        // 7. Generic Fallback
         val nextCand = session.nextCandidate
         return if (nextCand != null) {
             PlaybackAction.NextCandidate(nextCand, "Mencoba sumber video alternatif...")

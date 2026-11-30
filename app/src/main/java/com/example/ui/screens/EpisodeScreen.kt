@@ -41,6 +41,7 @@ import com.example.utils.FormatUtils
 @Composable
 fun EpisodeScreen(viewModel: AnimeViewModel) {
     val episodeDetailState by viewModel.episodeDetail.collectAsStateWithLifecycle()
+    val episodeChapters by viewModel.episodeChapters.collectAsStateWithLifecycle()
     val animeDetailState by viewModel.animeDetail.collectAsStateWithLifecycle()
     val selectedEpisodeUrl by viewModel.selectedEpisodeUrl.collectAsStateWithLifecycle()
     val playbackPrefs by viewModel.playbackPreferences.collectAsStateWithLifecycle()
@@ -185,48 +186,51 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                             .background(Color.Black),
                         contentAlignment = Alignment.Center
                     ) {
-                        ExoVideoPlayer(
-                            title = detail.title,
-                            streamUrl = activeIframeUrl,
-                            streamEmbeds = detail.streamEmbeds,
-                            currentEpisodeIndex = currentEpisodeIndex,
-                            totalEpisodes = episodesList.size,
-                            hasPrevEpisode = prevEpisodeIndex != null,
-                            hasNextEpisode = nextEpisodeIndex != null,
-                            nextEpisodeTitle = nextEpisodeItem?.let { FormatUtils.formatEpisodeShort(it.title) },
-                            onPrevEpisode = {
-                                prevEpisodeIndex?.let { idx ->
-                                    episodesList.getOrNull(idx)?.let { viewModel.selectEpisode(it.link) }
-                                }
-                            },
-                            onNextEpisode = {
-                                nextEpisodeItem?.let { viewModel.selectEpisode(it.link) }
-                            },
-                            onEpisodeChange = { index ->
-                                episodesList.getOrNull(index)?.let { viewModel.selectEpisode(it.link) }
-                            },
-                            onBack = { viewModel.goBack() },
-                            initialPositionMs = savedResumePos,
-                            hardwareAccel = playbackPrefs.hardwareAccel,
-                            dataSaver = playbackPrefs.dataSaver,
-                            autoPlayNext = playbackPrefs.autoPlayNext,
-                            defaultQuality = playbackPrefs.defaultQuality,
-                            subtitleStyle = playbackPrefs.subtitleStyle,
-                            onSaveProgress = { posMs, durMs ->
-                                viewModel.saveEpisodeProgress(activeEpisodeUrl, detail.title, posMs, durMs)
-                            },
-                            onPlaybackEnded = {
-                                nextEpisodeItem?.let { nextEp ->
-                                    Toast.makeText(
-                                        context,
-                                        "Melanjutkan ke ${FormatUtils.formatEpisodeShort(nextEp.title)}",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    viewModel.selectEpisode(nextEp.link)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        key(activeEpisodeUrl) {
+                            ExoVideoPlayer(
+                                title = detail.title,
+                                streamUrl = activeIframeUrl,
+                                streamEmbeds = detail.streamEmbeds,
+                                currentEpisodeIndex = currentEpisodeIndex,
+                                totalEpisodes = episodesList.size,
+                                hasPrevEpisode = prevEpisodeIndex != null,
+                                hasNextEpisode = nextEpisodeIndex != null,
+                                nextEpisodeTitle = nextEpisodeItem?.let { FormatUtils.formatEpisodeShort(it.title) },
+                                onPrevEpisode = {
+                                    prevEpisodeIndex?.let { idx ->
+                                        episodesList.getOrNull(idx)?.let { viewModel.selectEpisode(it.link) }
+                                    }
+                                },
+                                onNextEpisode = {
+                                    nextEpisodeItem?.let { viewModel.selectEpisode(it.link) }
+                                },
+                                onEpisodeChange = { index ->
+                                    episodesList.getOrNull(index)?.let { viewModel.selectEpisode(it.link) }
+                                },
+                                onBack = { viewModel.goBack() },
+                                initialPositionMs = savedResumePos,
+                                hardwareAccel = playbackPrefs.hardwareAccel,
+                                dataSaver = playbackPrefs.dataSaver,
+                                autoPlayNext = playbackPrefs.autoPlayNext,
+                                defaultQuality = playbackPrefs.defaultQuality,
+                                subtitleStyle = playbackPrefs.subtitleStyle,
+                                chapters = episodeChapters,
+                                onSaveProgress = { posMs, durMs ->
+                                    viewModel.saveEpisodeProgress(activeEpisodeUrl, detail.title, posMs, durMs)
+                                },
+                                onPlaybackEnded = {
+                                    nextEpisodeItem?.let { nextEp ->
+                                        Toast.makeText(
+                                            context,
+                                            "Melanjutkan ke ${FormatUtils.formatEpisodeShort(nextEp.title)}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        viewModel.selectEpisode(nextEp.link)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(20.dp))

@@ -548,7 +548,8 @@ abstract class BaseAnimestreamScraper(
 
                             created.webViewClient = object : WebViewClient() {
                                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                                    Log.w(tag, "WebView render process gone during fallback (didCrash=${detail?.didCrash()})")
+                                    val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
+                                    Log.w(tag, "WebView render process gone during fallback (didCrash=$didCrash)")
                                     finishWith(null, destroyNow = true)
                                     return true
                                 }

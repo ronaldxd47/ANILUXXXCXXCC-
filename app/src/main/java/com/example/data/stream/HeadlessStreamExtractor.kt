@@ -133,7 +133,8 @@ object HeadlessStreamExtractor {
                                     view: WebView?,
                                     detail: RenderProcessGoneDetail?
                                 ): Boolean {
-                                    Log.w(TAG, "Headless WebView render process gone: didCrash=${detail?.didCrash()}")
+                                    val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
+                                    Log.w(TAG, "Headless WebView render process gone: didCrash=$didCrash")
                                     val ranked = synchronized(collectedCandidates) {
                                         CandidateRanker.rankCandidates(collectedCandidates.toList())
                                     }
@@ -283,19 +284,19 @@ object HeadlessStreamExtractor {
 
     private fun isMediaStreamUrl(url: String): Boolean {
         val lower = url.lowercase()
-        // Abaikan iklan dan tracking
+        // Abaikan iklan, gambar, aset statis, dan chunk segmen tunggal (.m4s / .ts segmen tanpa manifest)
         if (lower.contains("googleads") || lower.contains("analytics") || lower.contains("doubleclick") ||
-            lower.contains("favicon") || lower.contains(".css") || lower.contains(".jpg") || lower.contains(".png")
+            lower.contains("favicon") || lower.contains(".css") || lower.contains(".jpg") ||
+            lower.contains(".png") || lower.contains(".m4s")
         ) {
             return false
         }
         return lower.contains(".m3u8") ||
-                lower.contains(".mpd") ||
-                lower.contains(".mp4") ||
-                lower.contains(".webm") ||
-                lower.contains(".mkv") ||
-                lower.contains("videoplayback") ||
-                (lower.contains(".m4s") && !lower.contains("audio"))
+            lower.contains(".mpd") ||
+            lower.contains(".mp4") ||
+            lower.contains(".webm") ||
+            lower.contains(".mkv") ||
+            lower.contains("videoplayback")
     }
 
     private fun getOrigin(url: String): String {

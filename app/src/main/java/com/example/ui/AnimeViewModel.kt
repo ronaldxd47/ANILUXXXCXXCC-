@@ -5,6 +5,8 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
+import com.example.playback.EpisodePlaybackChapters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,6 +35,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val libraryRepository: UserLibraryRepository = LocalUserLibraryRepository(db.savedAnimeDao())
     private val scheduleRepository: ScheduleRepository = ScheduleRepository()
     private val animeRepository: AnimeRepository = MultiSourceAnimeRepository(application)
+    private val chapterRepository: ChapterMetadataRepository = NetworkChapterMetadataRepository()
     private val preferencesRepository: PreferencesRepository = LocalPreferencesRepository(application)
 
     // Screen State
@@ -68,6 +71,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _episodeDetail = MutableStateFlow<UiState<EpisodeDetail>>(UiState.Idle)
     val episodeDetail: StateFlow<UiState<EpisodeDetail>> = _episodeDetail.asStateFlow()
 
+    private val _episodeChapters = MutableStateFlow(EpisodePlaybackChapters())
+    val episodeChapters: StateFlow<EpisodePlaybackChapters> = _episodeChapters.asStateFlow()
+
     // Library (Bookmarks & History)
     private val _bookmarkedAnime = MutableStateFlow<List<ScrapedAnime>>(emptyList())
     val bookmarkedAnime: StateFlow<List<ScrapedAnime>> = _bookmarkedAnime.asStateFlow()
@@ -91,6 +97,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var detailJob: Job? = null
     private var episodeJob: Job? = null
+    private var chapterJob: Job? = null
 
     init {
         observeUserLibrary()
@@ -284,11 +291,37 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         navigateTo(Screen.Episode)
 
         episodeJob?.cancel()
+        chapterJob?.cancel()
+        _episodeChapters.value = EpisodePlaybackChapters()
+
         episodeJob = viewModelScope.launch {
             _episodeDetail.value = UiState.Loading
             val episodeDetails = animeRepository.getEpisodeDetail(url, timeout = 20000L)
             if (episodeDetails != null && (episodeDetails.streamEmbeds.isNotEmpty() || episodeDetails.downloads.isNotEmpty())) {
                 _episodeDetail.value = UiState.Success(episodeDetails)
+                if (episodeDetails.chapters.markers.isNotEmpty()) {
+                    _episodeChapters.value = episodeDetails.chapters
+                } else {
+                    val seriesTitle = (_animeDetail.value as? UiState.Success)?.data?.title
+                        ?.takeIf { it.isNotBlank() }
+                        ?: episodeDetails.title
+                    chapterJob = viewModelScope.launch {
+                        try {
+                            val fetched = chapterRepository.getEpisodeChapters(
+                                animeTitle = seriesTitle,
+                                episodeTitle = episodeDetails.title,
+                                episodeUrl = url
+                            )
+                            if (fetched.markers.isNotEmpty() && _selectedEpisodeUrl.value == url) {
+                                _episodeChapters.value = fetched
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.d(TAG, "Episode chapters unavailable: ${e.message}")
+                        }
+                    }
+                }
             } else {
                 _episodeDetail.value = UiState.Error("Server video belum tersedia atau timeout. Silakan coba muat ulang.")
             }

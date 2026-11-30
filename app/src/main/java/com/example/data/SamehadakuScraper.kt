@@ -38,7 +38,8 @@ data class EpisodeItem(
 data class EpisodeDetail(
     val title: String,
     val streamEmbeds: List<StreamEmbed> = emptyList(),
-    val downloads: List<DownloadGroup> = emptyList()
+    val downloads: List<DownloadGroup> = emptyList(),
+    val chapters: com.example.playback.EpisodePlaybackChapters = com.example.playback.EpisodePlaybackChapters()
 )
 
 data class StreamEmbed(

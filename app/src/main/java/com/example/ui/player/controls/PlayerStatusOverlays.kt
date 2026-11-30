@@ -1,5 +1,6 @@
 package com.example.ui.player.controls
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,40 +17,73 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ui.theme.ObsidianBorder
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianSurfaceElevated
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
 
 /**
- * Overlay status loading ekstraksi stream video.
+ * Overlay status loading ekstraksi stream video bergaya Editorial Midnight Cinema.
  */
 @Composable
 fun ResolvingOverlay(
     stageLabel: String = "Menyiapkan sumber stream...",
+    onSwitchToWeb: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.72f)),
+            .background(Color.Black.copy(alpha = 0.72f))
+            .padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.secondary,
-                strokeWidth = 3.dp,
-                modifier = Modifier.size(38.dp)
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = stageLabel,
-                color = Color.White,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold
-            )
+        Surface(
+            color = ObsidianSurface.copy(alpha = 0.92f),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, ObsidianBorder),
+            modifier = Modifier.widthIn(max = 320.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 3.dp,
+                    modifier = Modifier.size(34.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = stageLabel,
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                )
+                if (onSwitchToWeb != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    TextButton(
+                        onClick = onSwitchToWeb,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_resolving_web_btn")
+                    ) {
+                        Text(
+                            text = "Buka di Web Player",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 /**
- * Indikator buffering ketika player sedang memuat segmen video berikutnya.
+ * Indikator buffering kompak ketika ExoPlayer sedang memuat segmen video berikutnya.
  */
 @Composable
 fun BufferingOverlay(
@@ -59,17 +93,37 @@ fun BufferingOverlay(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
-        CircularProgressIndicator(
-            color = MaterialTheme.colorScheme.primary,
-            strokeWidth = 3.dp,
-            modifier = Modifier.size(42.dp)
-        )
+        Surface(
+            color = ObsidianSurfaceElevated.copy(alpha = 0.85f),
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.dp, ObsidianBorder)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    strokeWidth = 2.5.dp,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = "Memuat video...",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
     }
 }
 
 /**
- * Overlay error pemutaran dengan opsi pemulihan (Coba Ulang, Web Player, Ganti Server).
+ * Overlay error pemutaran dengan layout FlowRow responsif agar tombol pemulihan
+ * (Coba Ulang, Web Player, Ganti Server) tidak terpotong di layar sempit.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaybackErrorOverlay(
     errorMessage: String,
@@ -81,75 +135,88 @@ fun PlaybackErrorOverlay(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.9f))
+            .background(Color.Black.copy(alpha = 0.88f))
             .padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        Surface(
+            color = ObsidianSurface.copy(alpha = 0.96f),
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, ObsidianBorder),
+            modifier = Modifier.widthIn(max = 420.dp)
         ) {
-            Icon(
-                imageVector = Icons.Filled.ErrorOutline,
-                contentDescription = "Pemutaran Gagal",
-                tint = MaterialTheme.colorScheme.error,
-                modifier = Modifier.size(40.dp)
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = "Pemutar Mengalami Kendala",
-                color = Color.White,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = errorMessage,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = onRetry,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("player_error_retry_btn")
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.ErrorOutline,
+                    contentDescription = "Pemutaran Gagal",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(36.dp)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Pemutar Mengalami Kendala",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = errorMessage,
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Coba Ulang", style = MaterialTheme.typography.labelMedium)
-                }
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_error_retry_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Coba Ulang", style = MaterialTheme.typography.labelMedium)
+                    }
 
-                OutlinedButton(
-                    onClick = onSwitchToWeb,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.secondary),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("player_error_web_btn")
-                ) {
-                    Text("Web Player", style = MaterialTheme.typography.labelMedium)
-                }
+                    OutlinedButton(
+                        onClick = onSwitchToWeb,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.secondary),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_error_web_btn")
+                    ) {
+                        Text("Web Player", style = MaterialTheme.typography.labelMedium)
+                    }
 
-                OutlinedButton(
-                    onClick = onOpenServerSelector,
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 48.dp)
-                        .testTag("player_error_server_btn")
-                ) {
-                    Text("Ganti Server", style = MaterialTheme.typography.labelMedium)
+                    OutlinedButton(
+                        onClick = onOpenServerSelector,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = TextPrimary),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_error_server_btn")
+                    ) {
+                        Text("Ganti Server", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
         }
@@ -177,7 +244,7 @@ fun AutoPlayCountdownOverlay(
         Surface(
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(14.dp),
-            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             modifier = Modifier.widthIn(max = 380.dp)
         ) {
             Column(
@@ -218,11 +285,14 @@ fun AutoPlayCountdownOverlay(
                             .defaultMinSize(minHeight = 48.dp)
                             .testTag("player_autoplay_now_btn")
                     ) {
-                        Text("Putar Sekarang", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "Putar Sekarang",
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
                 }
             }
         }
     }
 }
-

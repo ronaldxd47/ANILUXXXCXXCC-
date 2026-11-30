@@ -69,6 +69,21 @@ class PlaybackController(
     ) {
         val gen = generationCounter.incrementAndGet()
         activeTask?.cancel()
+
+        if (embedUrl.isBlank()) {
+            playerManager.pause()
+            _state.value = PlaybackUiState(
+                activeEmbedUrl = "",
+                currentServerName = serverName,
+                isResolving = false,
+                pipelineStageLabel = "Server tidak tersedia",
+                activeEngine = PlaybackEngine.EXO,
+                hasPlaybackError = true,
+                playbackErrorMessage = "Link server stream belum tersedia. Silakan pilih server lain."
+            )
+            return
+        }
+
         val startNanoMs = monotonicNowMs()
 
         _state.value = PlaybackUiState(
@@ -169,33 +184,42 @@ class PlaybackController(
     }
 
     private fun handlePrepareFailure(cause: Throwable?, resumePositionMs: Long) {
-        val currentState = _state.value
-        val nextCand = currentState.session.nextCandidate
-        if (nextCand != null) {
-            val nextSession = currentState.session.advanceToNextCandidate()
+        var session = _state.value.session
+        var lastCause = cause
+
+        while (session.hasNextCandidate) {
+            val nextCand = session.nextCandidate ?: break
+            session = session.advanceToNextCandidate()
             val nextStream = nextCand.toResolvedStream()
             val targetEngine = PlaybackRouter.route(nextCand)
+
             if (targetEngine == PlaybackEngine.EXO) {
-                _state.value = currentState.copy(
+                _state.value = _state.value.copy(
                     activeEngine = PlaybackEngine.EXO,
                     resolvedStream = nextStream,
-                    session = nextSession,
+                    session = session,
                     hasPlaybackError = false
                 )
-                val nextPrep = playerManager.prepareCandidate(nextCand, playWhenReady = true, startPositionMs = resumePositionMs)
+                val nextPrep = playerManager.prepareCandidate(
+                    nextCand,
+                    playWhenReady = true,
+                    startPositionMs = resumePositionMs
+                )
                 if (nextPrep.isSuccess) return
+                lastCause = nextPrep.exceptionOrNull() ?: lastCause
             } else {
                 playerManager.pause()
-                _state.value = currentState.copy(
+                _state.value = _state.value.copy(
                     activeEngine = PlaybackEngine.WEBVIEW,
                     resolvedStream = nextStream,
-                    session = nextSession.switchToWeb(),
+                    session = session.switchToWeb(),
                     hasPlaybackError = false
                 )
                 return
             }
         }
 
+        val currentState = _state.value
         if (currentState.session.canFallbackToWeb) {
             playerManager.pause()
             _state.value = currentState.copy(
@@ -207,7 +231,7 @@ class PlaybackController(
         } else {
             _state.value = currentState.copy(
                 hasPlaybackError = true,
-                playbackErrorMessage = cause?.message ?: "Gagal menyiapkan sumber media di pemutar"
+                playbackErrorMessage = lastCause?.message ?: "Gagal menyiapkan sumber media di pemutar"
             )
         }
     }
@@ -386,5 +410,12 @@ class PlaybackController(
 
     fun switchToExoManual(resumePositionMs: Long = 0L) {
         startStream(_state.value.activeEmbedUrl, _state.value.currentServerName, resumePositionMs)
+    }
+
+    fun dispose() {
+        generationCounter.incrementAndGet()
+        activeTask?.cancel()
+        activeTask = null
+        _state.value = _state.value.copy(isResolving = false)
     }
 }
