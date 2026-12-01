@@ -26,6 +26,7 @@ object StreamValidator {
     private const val MAX_PROBE_BYTES = 4096
     private const val VALID_CACHE_TTL_MS = 60_000L
     private const val SHORT_CACHE_TTL_MS = 12_000L
+    private const val MAX_CACHE_ENTRIES = 200
 
     private val probeClient = OkHttpClient.Builder()
         .followRedirects(true)
@@ -56,6 +57,24 @@ object StreamValidator {
     fun clearCache() {
         validationCache.clear()
     }
+
+    private fun putCacheEntry(cacheKey: String, result: ValidationResult, ttlMs: Long) {
+        val now = monotonicNowMs()
+        if (validationCache.size >= MAX_CACHE_ENTRIES) {
+            validationCache.entries.removeIf { it.value.expiresAtNanoMs <= now }
+            if (validationCache.size >= MAX_CACHE_ENTRIES) {
+                val excess = validationCache.size - MAX_CACHE_ENTRIES + 1
+                validationCache.keys.take(excess).forEach { validationCache.remove(it) }
+            }
+        }
+        validationCache[cacheKey] = CacheEntry(result, now + ttlMs)
+    }
+
+    internal fun recordCacheForTest(url: String, headers: Map<String, String>, result: ValidationResult, ttlMs: Long = VALID_CACHE_TTL_MS) {
+        putCacheEntry(buildCacheKey(url, headers), result, ttlMs)
+    }
+
+    internal fun cacheSizeForTest(): Int = validationCache.size
 
     sealed class ValidationResult {
         data class Valid(
@@ -147,7 +166,7 @@ object StreamValidator {
                     is ValidationResult.Invalid -> if (result.isDeadLink) VALID_CACHE_TTL_MS else SHORT_CACHE_TTL_MS
                     is ValidationResult.Inconclusive -> SHORT_CACHE_TTL_MS
                 }
-                validationCache[cacheKey] = CacheEntry(result, monotonicNowMs() + ttl)
+                putCacheEntry(cacheKey, result, ttl)
                 return@withContext result
             }
         } catch (e: CancellationException) {
@@ -171,7 +190,7 @@ object StreamValidator {
                     isTokenExpired = false
                 )
             }
-            validationCache[cacheKey] = CacheEntry(fallbackRes, monotonicNowMs() + SHORT_CACHE_TTL_MS)
+            putCacheEntry(cacheKey, fallbackRes, SHORT_CACHE_TTL_MS)
             return@withContext fallbackRes
         }
     }

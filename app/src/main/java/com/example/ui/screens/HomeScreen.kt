@@ -10,12 +10,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
@@ -76,92 +76,102 @@ fun HomeScreen(viewModel: AnimeViewModel) {
     ) {
         val gridColumns = responsiveGridColumns(maxWidth)
 
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .testTag("home_lazy_list")
         ) {
-            Spacer(modifier = Modifier.statusBarsPadding())
+            item(key = "status_spacer") {
+                Spacer(modifier = Modifier.statusBarsPadding())
+            }
 
-            // Editorial Top App Bar
-            HomeEditorialTopBar(
-                userName = userProfile.name,
-                isRefreshing = latestUpdates is UiState.Loading,
-                onProfileClick = { viewModel.navigateTo(Screen.Profile) },
-                onRefreshClick = { viewModel.refreshData(forceRefresh = true) },
-                onSearchClick = { viewModel.navigateTo(Screen.Search) }
-            )
+            item(key = "top_bar") {
+                HomeEditorialTopBar(
+                    userName = userProfile.name,
+                    isRefreshing = latestUpdates is UiState.Loading,
+                    onProfileClick = { viewModel.navigateTo(Screen.Profile) },
+                    onRefreshClick = { viewModel.refreshData(forceRefresh = true) },
+                    onSearchClick = { viewModel.navigateTo(Screen.Search) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Spotlight Carousel
             if (trendingAnime.isNotEmpty()) {
-                FeaturedSpotlightCarousel(
-                    items = trendingAnime,
-                    onAnimeClick = { viewModel.selectAnime(it.link) }
-                )
-                Spacer(modifier = Modifier.height(24.dp))
+                item(key = "spotlight") {
+                    FeaturedSpotlightCarousel(
+                        items = trendingAnime,
+                        onAnimeClick = { viewModel.selectAnime(it.link) }
+                    )
+                    Spacer(modifier = Modifier.height(24.dp))
+                }
             }
 
-            // Quick Discovery Genres
-            EditorialGenreStrip(
-                onGenreClick = { genre ->
-                    if (genre.isBlank()) {
-                        viewModel.navigateTo(Screen.Catalog)
-                    } else {
-                        viewModel.performSearch(genre, immediateSaveHistory = true)
-                        viewModel.navigateTo(Screen.Search)
+            item(key = "genres") {
+                EditorialGenreStrip(
+                    onGenreClick = { genre ->
+                        if (genre.isBlank()) {
+                            viewModel.navigateTo(Screen.Catalog)
+                        } else {
+                            viewModel.performSearch(genre, immediateSaveHistory = true)
+                            viewModel.navigateTo(Screen.Search)
+                        }
                     }
-                }
-            )
+                )
+            }
 
-            // Real Watch History (only displayed if user has genuinely opened/watched items)
             if (historyAnime.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(28.dp))
-                SectionHeader(
-                    title = "Lanjutkan Nonton",
-                    actionLabel = "Semua",
-                    onActionClick = { viewModel.navigateTo(Screen.Library) },
-                    modifier = Modifier.padding(horizontal = 20.dp)
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(historyAnime.take(10), key = { it.link }) { item ->
-                        ContinueWatchingCard(
-                            anime = item,
-                            onClick = { viewModel.selectAnime(item.link) }
-                        )
+                item(key = "history") {
+                    Spacer(modifier = Modifier.height(28.dp))
+                    SectionHeader(
+                        title = "Lanjutkan Nonton",
+                        actionLabel = "Semua",
+                        onActionClick = { viewModel.navigateTo(Screen.Library) },
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(historyAnime.take(10), key = { it.link }) { item ->
+                            ContinueWatchingCard(
+                                anime = item,
+                                onClick = { viewModel.selectAnime(item.link) }
+                            )
+                        }
                     }
                 }
             }
 
-            // Today's Schedule Strip
             if (todaySchedule.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(28.dp))
-                TodayScheduleStrip(
-                    scheduleData = todaySchedule,
-                    onAnimeClick = { anime -> viewModel.selectAnime(anime.link) },
-                    onSeeAllClick = { viewModel.navigateTo(Screen.Schedule) }
-                )
+                item(key = "schedule") {
+                    Spacer(modifier = Modifier.height(28.dp))
+                    TodayScheduleStrip(
+                        scheduleData = todaySchedule,
+                        onAnimeClick = { anime -> viewModel.selectAnime(anime.link) },
+                        onSeeAllClick = { viewModel.navigateTo(Screen.Schedule) }
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            item(key = "latest_spacer") {
+                Spacer(modifier = Modifier.height(28.dp))
+            }
 
             when (val state = latestUpdates) {
                 is UiState.Loading -> {
-                    Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                        SkeletonBox(modifier = Modifier.fillMaxWidth().height(200.dp))
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            repeat(gridColumns) {
-                                SkeletonBox(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(0.68f)
-                                )
+                    item(key = "loading_skeleton") {
+                        Column(modifier = Modifier.padding(horizontal = 20.dp)) {
+                            SkeletonBox(modifier = Modifier.fillMaxWidth().height(200.dp))
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                repeat(gridColumns) {
+                                    SkeletonBox(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(0.68f)
+                                    )
+                                }
                             }
                         }
                     }
@@ -169,121 +179,147 @@ fun HomeScreen(viewModel: AnimeViewModel) {
 
                 is UiState.Success -> {
                     val allData = state.data
-                    val donghuaOnly = remember(allData) {
-                        allData.filter {
-                            AnimeSource.isDonghuaUrl(it.link) || it.type.equals("Donghua", ignoreCase = true)
+                    val donghuaOnly = allData.filter {
+                        AnimeSource.isDonghuaUrl(it.link) || it.type.equals("Donghua", ignoreCase = true)
+                    }
+
+                    if (donghuaOnly.isNotEmpty()) {
+                        item(key = "donghua_showcase") {
+                            SectionHeader(
+                                title = "Donghua 3D Pilihan",
+                                subtitle = "Anichin & Donghub",
+                                actionLabel = "Katalog",
+                                onActionClick = { viewModel.navigateTo(Screen.Catalog) },
+                                modifier = Modifier.padding(horizontal = 20.dp)
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(donghuaOnly.take(12), key = { it.link }) { item ->
+                                    Box(modifier = Modifier.width(136.dp)) {
+                                        MediaPosterCard(
+                                            anime = item,
+                                            onClick = { viewModel.selectAnime(item.link) }
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(28.dp))
                         }
                     }
 
-                    // Dedicated Donghua Showcase
-                    if (donghuaOnly.isNotEmpty()) {
+                    val filteredData = when (selectedCategoryFilter) {
+                        "ANIME" -> allData.filter {
+                            !AnimeSource.isDonghuaUrl(it.link) && !it.type.equals("Donghua", ignoreCase = true)
+                        }
+                        "DONGHUA" -> donghuaOnly
+                        else -> allData
+                    }
+
+                    item(key = "latest_header") {
                         SectionHeader(
-                            title = "Donghua 3D Pilihan",
-                            subtitle = "Anichin & Donghub",
-                            actionLabel = "Katalog",
-                            onActionClick = { viewModel.navigateTo(Screen.Catalog) },
+                            title = "Rilis Terbaru",
+                            subtitle = "${filteredData.size} judul tersedia",
                             modifier = Modifier.padding(horizontal = 20.dp)
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    }
+
+                    item(key = "category_filter") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            items(donghuaOnly.take(12), key = { it.link }) { item ->
-                                Box(modifier = Modifier.width(136.dp)) {
-                                    MediaPosterCard(
-                                        anime = item,
-                                        onClick = { viewModel.selectAnime(item.link) }
+                            listOf(
+                                "ALL" to "Semua",
+                                "ANIME" to "Anime JP",
+                                "DONGHUA" to "3D Donghua"
+                            ).forEach { (key, label) ->
+                                val selected = selectedCategoryFilter == key
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 40.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primary
+                                            else Color.Transparent
+                                        )
+                                        .clickable { selectedCategoryFilter = key }
+                                        .testTag("home_filter_$key"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(28.dp))
+                        Spacer(modifier = Modifier.height(16.dp))
                     }
-
-                    val filteredData = remember(allData, selectedCategoryFilter) {
-                        when (selectedCategoryFilter) {
-                            "ANIME" -> allData.filter {
-                                !AnimeSource.isDonghuaUrl(it.link) && !it.type.equals("Donghua", ignoreCase = true)
-                            }
-                            "DONGHUA" -> donghuaOnly
-                            else -> allData
-                        }
-                    }
-
-                    SectionHeader(
-                        title = "Rilis Terbaru",
-                        subtitle = "${filteredData.size} judul tersedia",
-                        modifier = Modifier.padding(horizontal = 20.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // Segmented Category Filter
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceContainer)
-                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf(
-                            "ALL" to "Semua",
-                            "ANIME" to "Anime JP",
-                            "DONGHUA" to "3D Donghua"
-                        ).forEach { (key, label) ->
-                            val selected = selectedCategoryFilter == key
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .defaultMinSize(minHeight = 40.dp)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .background(
-                                        if (selected) MaterialTheme.colorScheme.primary
-                                        else Color.Transparent
-                                    )
-                                    .clickable { selectedCategoryFilter = key }
-                                    .testTag("home_filter_$key"),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = label,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(16.dp))
 
                     if (filteredData.isEmpty()) {
-                        EmptyStateView(
-                            title = "Belum ada rilis di kategori ini",
-                            subtitle = "Coba pilih filter Semua atau muat ulang beranda."
-                        )
+                        item(key = "empty_category") {
+                            EmptyStateView(
+                                title = "Belum ada rilis di kategori ini",
+                                subtitle = "Coba pilih filter Semua atau muat ulang beranda."
+                            )
+                        }
                     } else {
-                        AnimeGridSection(
-                            animes = filteredData,
-                            columns = gridColumns,
-                            onAnimeClick = { viewModel.selectAnime(it.link) }
-                        )
+                        val safeColumns = gridColumns.coerceAtLeast(1)
+                        val chunkedRows = filteredData.chunked(safeColumns)
+                        itemsIndexed(
+                            items = chunkedRows,
+                            key = { idx, row -> "grid_${selectedCategoryFilter}_${idx}_${row.first().link}" }
+                        ) { rowIdx, rowItems ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp)
+                                    .padding(bottom = if (rowIdx < chunkedRows.lastIndex) 16.dp else 0.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                rowItems.forEach { anime ->
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        MediaPosterCard(
+                                            anime = anime,
+                                            onClick = { viewModel.selectAnime(anime.link) }
+                                        )
+                                    }
+                                }
+                                repeat(safeColumns - rowItems.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
                     }
                 }
 
                 is UiState.Error -> {
-                    ErrorStateView(
-                        message = state.message,
-                        onRetry = { viewModel.refreshData(forceRefresh = true) }
-                    )
+                    item(key = "error_state") {
+                        ErrorStateView(
+                            message = state.message,
+                            onRetry = { viewModel.refreshData(forceRefresh = true) }
+                        )
+                    }
                 }
 
                 else -> {}
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            item(key = "bottom_spacer") {
+                Spacer(modifier = Modifier.height(32.dp))
+            }
         }
     }
 }

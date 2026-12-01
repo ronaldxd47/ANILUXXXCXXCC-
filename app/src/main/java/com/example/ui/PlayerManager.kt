@@ -1,117 +1,162 @@
 package com.example.ui
 
 import android.content.Context
-import android.net.Uri
+import android.os.Build
 import android.util.Log
-import androidx.annotation.OptIn
+import android.view.View
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.Tracks
-import androidx.media3.common.VideoSize
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
-import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.ui.CaptionStyleCompat
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.StreamMediaType
 import com.example.data.stream.detector.ProtocolDetector
+import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
+import com.example.playback.PlaybackEngineState
+import com.example.playback.PlayerAspectRatio
+import com.example.playback.PlayerAudioTrack
 import com.example.playback.PlayerSubtitleTrack
 import com.example.playback.PlayerTrackHelper
-import com.example.playback.datasource.PolicyAwareHttpDataSourceFactory
+import com.example.playback.RealLibVlcBackend
+import com.example.playback.RobolectricStubVlcBackend
+import com.example.playback.VlcBackend
+import com.example.playback.VlcBackendCallbacks
+import com.example.playback.VlcTrackMetadata
+import com.example.playback.proxy.LocalStreamProxy
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.util.Locale
+import kotlinx.coroutines.launch
+import org.videolan.libvlc.util.VLCVideoLayout
 
 /**
- * Singleton [PlayerManager] sebagai single source of truth untuk siklus hidup Media3 [ExoPlayer].
- * Mengelola instance player tunggal, per-stage [PolicyAwareHttpDataSourceFactory],
- * pemilihan track kualitas & subtitle dinamis, serta pembaruan StateFlow reaktif untuk UI.
+ * Callback listener dari [PlayerManager] ke UI orchestrator & [PlaybackController].
  */
-@OptIn(UnstableApi::class)
+interface VlcPlaybackListener {
+    fun onIsPlayingChanged(isPlaying: Boolean) {}
+    fun onEngineStateChanged(state: PlaybackEngineState) {}
+    fun onPlaybackEnded() {}
+    fun onPlaybackFailure(failure: PlayerFailure) {}
+}
+
+/**
+ * Singleton [PlayerManager] sebagai single source of truth untuk siklus hidup VideoLAN LibVLC ([VlcBackend]).
+ *
+ * Fitur utama:
+ * - Rendering stabil pada [VLCVideoLayout] (TextureView mode) dengan proteksi window attach & transisi fullscreen.
+ * - Header isolation & forwarding via [LocalStreamProxy] agar Origin, Cookie, Authorization, dan per-stage headers tidak hilang.
+ * - Deteksi black screen berbasis event LibVLC (`Vout == 0`, `AudioOnly`, watchdog timeout 16s, video-output watchdog 3.5s).
+ * - Pemulihan posisi tontonan, audio/subtitle track switching, playback speed, dan aspect ratio nyata LibVLC.
+ */
 class PlayerManager private constructor(context: Context) {
 
     private val appContext: Context = context.applicationContext
+    private val localProxy = LocalStreamProxy()
+    private val watchdogScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private var exoPlayer: ExoPlayer? = null
-    private var currentListener: Player.Listener? = null
-    private var externalPlayerListener: Player.Listener? = null
+    private var backend: VlcBackend? = null
+    private var currentVlcOptionsSignature: String = ""
+
+    private var attachedLayout: VLCVideoLayout? = null
+    private var pendingAttachListener: View.OnAttachStateChangeListener? = null
+    private var pendingLayoutChangeListener: View.OnLayoutChangeListener? = null
+    private var pendingLayoutForAttach: VLCVideoLayout? = null
+
+    private var externalListener: VlcPlaybackListener? = null
     private var currentLifecycleOwner: LifecycleOwner? = null
     private var lifecycleObserver: DefaultLifecycleObserver? = null
 
     private var hardwareAccelEnabled: Boolean = true
+    private var forceSoftwareDecoderForCurrentStream: Boolean = false
     private var dataSaverEnabled: Boolean = false
+    private var subtitleStylePreference: String = "Kuning Sinematik"
     private var currentPlaybackSpeed: Float = 1.0f
-    private var defaultTargetQuality: String = "Auto"
     private var activeStream: ResolvedStream? = null
+    private var pendingStartPositionMs: Long = 0L
+    private var pendingPlayWhenAttached: Boolean = false
 
-    private val bandwidthMeter: DefaultBandwidthMeter by lazy {
-        DefaultBandwidthMeter.Builder(appContext).build()
-    }
+    private var loadingTimeoutJob: Job? = null
+    private var voutWatchdogJob: Job? = null
+    private var hasNotifiedEnded: Boolean = false
 
-    private val _playerFlow = MutableStateFlow<ExoPlayer?>(null)
-    val playerFlow: StateFlow<ExoPlayer?> = _playerFlow.asStateFlow()
+    private val _engineState = MutableStateFlow(PlaybackEngineState.IDLE)
+    val engineState: StateFlow<PlaybackEngineState> = _engineState.asStateFlow()
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
-    private val _playbackState = MutableStateFlow(Player.STATE_IDLE)
-    val playbackState: StateFlow<Int> = _playbackState.asStateFlow()
-
     private val _isBuffering = MutableStateFlow(false)
     val isBuffering: StateFlow<Boolean> = _isBuffering.asStateFlow()
+
+    private val _bufferingPercent = MutableStateFlow(0)
+    val bufferingPercent: StateFlow<Int> = _bufferingPercent.asStateFlow()
 
     private val _currentPosition = MutableStateFlow(0L)
     val currentPosition: StateFlow<Long> = _currentPosition.asStateFlow()
 
-    private val _bufferedPosition = MutableStateFlow(0L)
-    val bufferedPosition: StateFlow<Long> = _bufferedPosition.asStateFlow()
-
     private val _duration = MutableStateFlow(0L)
     val duration: StateFlow<Long> = _duration.asStateFlow()
 
-    private val _lastError = MutableStateFlow<PlaybackException?>(null)
-    val lastError: StateFlow<PlaybackException?> = _lastError.asStateFlow()
+    private val _voutCount = MutableStateFlow(0)
+    val voutCount: StateFlow<Int> = _voutCount.asStateFlow()
 
-    private val _currentQuality = MutableStateFlow("Auto")
-    val currentQuality: StateFlow<String> = _currentQuality.asStateFlow()
+    private val _hasVideoTrack = MutableStateFlow(false)
+    val hasVideoTrack: StateFlow<Boolean> = _hasVideoTrack.asStateFlow()
+
+    private val _hasAudioTrack = MutableStateFlow(false)
+    val hasAudioTrack: StateFlow<Boolean> = _hasAudioTrack.asStateFlow()
+
+    private val _isAudioOnly = MutableStateFlow(false)
+    val isAudioOnly: StateFlow<Boolean> = _isAudioOnly.asStateFlow()
+
+    private val _noVideoOutputDetected = MutableStateFlow(false)
+    val noVideoOutputDetected: StateFlow<Boolean> = _noVideoOutputDetected.asStateFlow()
+
+    private val _trackMetadata = MutableStateFlow(VlcTrackMetadata())
+    val trackMetadata: StateFlow<VlcTrackMetadata> = _trackMetadata.asStateFlow()
 
     private val _actualVideoResolution = MutableStateFlow("")
     val actualVideoResolution: StateFlow<String> = _actualVideoResolution.asStateFlow()
 
-    private val _availableQualities = MutableStateFlow(listOf("Auto"))
-    val availableQualities: StateFlow<List<String>> = _availableQualities.asStateFlow()
+    private val _availableAudioTracks = MutableStateFlow<List<PlayerAudioTrack>>(emptyList())
+    val availableAudioTracks: StateFlow<List<PlayerAudioTrack>> = _availableAudioTracks.asStateFlow()
+
+    private val _selectedAudioTrackId = MutableStateFlow<Int?>(null)
+    val selectedAudioTrackId: StateFlow<Int?> = _selectedAudioTrackId.asStateFlow()
 
     private val _availableSubtitles = MutableStateFlow<List<PlayerSubtitleTrack>>(emptyList())
     val availableSubtitles: StateFlow<List<PlayerSubtitleTrack>> = _availableSubtitles.asStateFlow()
 
+    private val _selectedSubtitleId = MutableStateFlow<Int?>(null)
+    val selectedSubtitleId: StateFlow<Int?> = _selectedSubtitleId.asStateFlow()
+
     private val _subtitlesDisabled = MutableStateFlow(false)
     val subtitlesDisabled: StateFlow<Boolean> = _subtitlesDisabled.asStateFlow()
 
-    private val _selectedSubtitleId = MutableStateFlow<String?>(null)
-    val selectedSubtitleId: StateFlow<String?> = _selectedSubtitleId.asStateFlow()
+    private val _aspectRatio = MutableStateFlow(PlayerAspectRatio.BEST_FIT)
+    val aspectRatio: StateFlow<PlayerAspectRatio> = _aspectRatio.asStateFlow()
 
-    val player: ExoPlayer?
-        get() = exoPlayer
+    private val _usingSoftwareDecoder = MutableStateFlow(false)
+    val usingSoftwareDecoder: StateFlow<Boolean> = _usingSoftwareDecoder.asStateFlow()
+
+    private val _lastError = MutableStateFlow<PlayerFailure?>(null)
+    val lastError: StateFlow<PlayerFailure?> = _lastError.asStateFlow()
 
     companion object {
         private const val TAG = "PlayerManager"
-        private const val DEFAULT_USER_AGENT =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        private const val LOADING_TIMEOUT_MS = 16_000L
+        private const val VOUT_WATCHDOG_MS = 3_500L
 
         @Volatile
         private var INSTANCE: PlayerManager? = null
+
+        @Volatile
+        private var testBackendFactory: ((ArrayList<String>, VlcBackendCallbacks) -> VlcBackend)? = null
 
         fun getInstance(context: Context): PlayerManager {
             return INSTANCE ?: synchronized(this) {
@@ -121,269 +166,554 @@ class PlayerManager private constructor(context: Context) {
 
         fun redactUrl(url: String): String = PlayerTrackHelper.redactUrl(url)
 
-        fun toCaptionStyleCompat(styleName: String): CaptionStyleCompat =
-            PlayerTrackHelper.toCaptionStyleCompat(styleName)
+        internal fun setBackendFactoryForTest(factory: ((ArrayList<String>, VlcBackendCallbacks) -> VlcBackend)?) {
+            testBackendFactory = factory
+        }
+
+        private fun isRobolectricEnvironment(): Boolean =
+            Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
     }
 
-    fun initializePlayer(
-        refererUrl: String,
-        externalListener: Player.Listener? = null,
-        hardwareAccel: Boolean = hardwareAccelEnabled
-    ): ExoPlayer {
-        val domainOrigin = try {
-            val uri = Uri.parse(refererUrl)
-            if (uri.scheme != null && uri.host != null) "${uri.scheme}://${uri.host}" else refererUrl
-        } catch (_: Exception) {
-            refererUrl
+    private fun createCallbacks(): VlcBackendCallbacks = object : VlcBackendCallbacks {
+        override fun onOpening() {
+            _engineState.value = PlaybackEngineState.OPENING
+            _isBuffering.value = true
+            _bufferingPercent.value = 0
+            externalListener?.onEngineStateChanged(PlaybackEngineState.OPENING)
         }
-        return initializePlayer(
-            customHeaders = mapOf("Referer" to refererUrl, "Origin" to domainOrigin),
-            externalListener = externalListener,
-            hardwareAccel = hardwareAccel
-        )
+
+        override fun onBuffering(percent: Int) {
+            val pct = percent.coerceIn(0, 100)
+            _bufferingPercent.value = pct
+            val buffering = pct < 100
+            _isBuffering.value = buffering
+            if (buffering && _engineState.value != PlaybackEngineState.PLAYING) {
+                _engineState.value = PlaybackEngineState.BUFFERING
+                externalListener?.onEngineStateChanged(PlaybackEngineState.BUFFERING)
+            } else if (!buffering && _isPlaying.value) {
+                _engineState.value = PlaybackEngineState.PLAYING
+                externalListener?.onEngineStateChanged(PlaybackEngineState.PLAYING)
+            }
+        }
+
+        override fun onPlaying() {
+            loadingTimeoutJob?.cancel()
+            _engineState.value = PlaybackEngineState.PLAYING
+            _isPlaying.value = true
+            _isBuffering.value = false
+            _bufferingPercent.value = 100
+            hasNotifiedEnded = false
+
+            backend?.let { b ->
+                if (pendingStartPositionMs > 0L) {
+                    val target = pendingStartPositionMs
+                    pendingStartPositionMs = 0L
+                    runCatching { b.time = target }
+                }
+                b.rate = currentPlaybackSpeed
+                refreshTrackSnapshot(b)
+            }
+
+            // Jangan anggap Playing == frame tampil: pantau vout dalam 3.5 detik
+            if (_voutCount.value == 0) {
+                startVoutWatchdog()
+            }
+            externalListener?.onIsPlayingChanged(true)
+            externalListener?.onEngineStateChanged(PlaybackEngineState.PLAYING)
+        }
+
+        override fun onPaused() {
+            _engineState.value = PlaybackEngineState.PAUSED
+            _isPlaying.value = false
+            _isBuffering.value = false
+            voutWatchdogJob?.cancel()
+            externalListener?.onIsPlayingChanged(false)
+            externalListener?.onEngineStateChanged(PlaybackEngineState.PAUSED)
+        }
+
+        override fun onStopped() {
+            cancelWatchdogs()
+            _engineState.value = PlaybackEngineState.STOPPED
+            _isPlaying.value = false
+            _isBuffering.value = false
+            externalListener?.onIsPlayingChanged(false)
+            externalListener?.onEngineStateChanged(PlaybackEngineState.STOPPED)
+        }
+
+        override fun onEndReached() {
+            cancelWatchdogs()
+            _engineState.value = PlaybackEngineState.ENDED
+            _isPlaying.value = false
+            _isBuffering.value = false
+            val dur = _duration.value
+            if (dur > 0L) {
+                _currentPosition.value = dur
+            }
+            if (!hasNotifiedEnded) {
+                hasNotifiedEnded = true
+                externalListener?.onIsPlayingChanged(false)
+                externalListener?.onEngineStateChanged(PlaybackEngineState.ENDED)
+                externalListener?.onPlaybackEnded()
+            }
+        }
+
+        override fun onVout(count: Int) {
+            _voutCount.value = count
+            if (count > 0) {
+                voutWatchdogJob?.cancel()
+                loadingTimeoutJob?.cancel()
+                _noVideoOutputDetected.value = false
+                _isAudioOnly.value = false
+                _hasVideoTrack.value = true
+                backend?.let { refreshTrackSnapshot(it) }
+            }
+        }
+
+        override fun onEsChanged() {
+            backend?.let { refreshTrackSnapshot(it) }
+        }
+
+        override fun onSurfacesReady() {
+            synchronized(this@PlayerManager) {
+                if (pendingPlayWhenAttached && activeStream != null) {
+                    pendingPlayWhenAttached = false
+                    startMediaPlayerAndRestorePosition()
+                }
+            }
+        }
+
+        override fun onSurfacesReady() {
+            synchronized(this@PlayerManager) {
+                if (pendingPlayWhenAttached && activeStream != null) {
+                    val activeBackend = backend
+                    if (activeBackend != null && activeBackend.areSurfacesReady()) {
+                        pendingPlayWhenAttached = false
+                        startMediaPlayerAndRestorePosition()
+                    }
+                }
+            }
+        }
+
+        override fun onTimeChanged(positionMs: Long, lengthMs: Long) {
+            _currentPosition.value = positionMs.coerceAtLeast(0L)
+            if (lengthMs > 0L) _duration.value = lengthMs
+        }
+
+        override fun onLengthChanged(lengthMs: Long) {
+            if (lengthMs > 0L) _duration.value = lengthMs
+        }
+
+        override fun onEncounteredError() {
+            cancelWatchdogs()
+            _engineState.value = PlaybackEngineState.ERROR
+            _isPlaying.value = false
+            _isBuffering.value = false
+
+            val upstreamFailure = localProxy.consumeLastUpstreamFailure()
+            val failure = if (upstreamFailure != null) {
+                PlayerFailure(
+                    kind = PlayerFailureKind.HTTP_ERROR,
+                    message = "Server mengembalikan HTTP ${upstreamFailure.statusCode} pada ${upstreamFailure.redactedUrl}",
+                    httpStatusCode = upstreamFailure.statusCode
+                )
+            } else {
+                PlayerFailure(
+                    kind = PlayerFailureKind.UNKNOWN,
+                    message = "LibVLC gagal memutar stream media ini."
+                )
+            }
+            _lastError.value = failure
+            externalListener?.onIsPlayingChanged(false)
+            externalListener?.onEngineStateChanged(PlaybackEngineState.ERROR)
+            externalListener?.onPlaybackFailure(failure)
+        }
     }
 
     @Synchronized
     fun initializePlayer(
         customHeaders: Map<String, String> = emptyMap(),
-        externalListener: Player.Listener? = null,
-        hardwareAccel: Boolean = hardwareAccelEnabled
-    ): ExoPlayer {
-        val needsRebuildForAccel = exoPlayer != null && hardwareAccel != hardwareAccelEnabled
+        listener: VlcPlaybackListener? = null,
+        hardwareAccel: Boolean = hardwareAccelEnabled,
+        dataSaver: Boolean = dataSaverEnabled,
+        subtitleStyle: String = subtitleStylePreference
+    ): Boolean {
         hardwareAccelEnabled = hardwareAccel
+        dataSaverEnabled = dataSaver
+        subtitleStylePreference = subtitleStyle
+        externalListener = listener
 
-        if (needsRebuildForAccel) {
-            releasePlayer()
+        val userAgent = customHeaders["User-Agent"]?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        val options = PlayerTrackHelper.buildLibVlcOptions(
+            subtitleStyle = subtitleStylePreference,
+            networkCachingMs = if (dataSaverEnabled) 2500 else 1600,
+            userAgent = userAgent
+        )
+        val sig = options.joinToString("|")
+
+        val existing = backend
+        if (existing != null && currentVlcOptionsSignature == sig) {
+            return true
         }
 
-        externalPlayerListener = externalListener
-
-        exoPlayer?.let { existing ->
-            Log.d(TAG, "Reusing existing healthy ExoPlayer instance")
-            _playerFlow.value = existing
-            return existing
+        if (existing != null) {
+            releasePlayer(keepExternalListener = true)
         }
 
-        Log.d(TAG, "Initializing fresh ExoPlayer instance (hwAccel=$hardwareAccelEnabled)...")
-
-        val safeHeaders = PlayerTrackHelper.sanitizeHeaders(customHeaders)
-        val userAgent = customHeaders["User-Agent"]?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
-
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(25000)
-            .setReadTimeoutMs(25000)
-            .setTransferListener(bandwidthMeter)
-            .setDefaultRequestProperties(safeHeaders)
-
-        val extractorsFactory = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(appContext, extractorsFactory)
-            .setDataSourceFactory(httpDataSourceFactory)
-
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                15000, // minBufferMs
-                50000, // maxBufferMs
-                2500,  // bufferForPlaybackMs
-                5000   // bufferForPlaybackAfterRebufferMs
-            )
-            .build()
-
-        val renderersFactory = DefaultRenderersFactory(appContext)
-            .setEnableDecoderFallback(true)
-            .setExtensionRendererMode(
-                if (hardwareAccelEnabled) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF
-            )
-
-        val newPlayer = ExoPlayer.Builder(appContext, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(loadControl)
-            .setBandwidthMeter(bandwidthMeter)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build(),
-                true
-            )
-            .setHandleAudioBecomingNoisy(true)
-            .build()
-            .apply {
-                playWhenReady = true
-            }
-
-        val internalListener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                _isPlaying.value = playing
-                externalPlayerListener?.onIsPlayingChanged(playing)
-            }
-
-            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                _isPlaying.value = playWhenReady && _playbackState.value != Player.STATE_ENDED
-                externalPlayerListener?.onPlayWhenReadyChanged(playWhenReady, reason)
-            }
-
-            override fun onPlaybackStateChanged(state: Int) {
-                _playbackState.value = state
-                _isBuffering.value = (state == Player.STATE_BUFFERING)
-                if (state == Player.STATE_READY) {
-                    _duration.value = newPlayer.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: 0L
-                    _currentPosition.value = newPlayer.currentPosition.coerceAtLeast(0L)
-                    _bufferedPosition.value = newPlayer.bufferedPosition.coerceAtLeast(_currentPosition.value)
-                } else if (state == Player.STATE_ENDED) {
-                    _isPlaying.value = false
+        return try {
+            Log.d(TAG, "Initializing LibVLC backend (hwAccel=$hardwareAccelEnabled)")
+            val callbacks = createCallbacks()
+            val created = testBackendFactory?.invoke(options, callbacks)
+                ?: if (isRobolectricEnvironment()) {
+                    RobolectricStubVlcBackend()
+                } else {
+                    RealLibVlcBackend(appContext, options, callbacks)
                 }
-                externalPlayerListener?.onPlaybackStateChanged(state)
-            }
 
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.height > 0) {
-                    val h = videoSize.height
-                    _actualVideoResolution.value = when {
-                        h >= 2000 -> "2160p"
-                        h >= 1400 -> "1440p"
-                        h >= 1000 -> "1080p"
-                        h >= 700 -> "720p"
-                        h >= 460 -> "480p"
-                        h >= 340 -> "360p"
-                        else -> "${h}p"
+            created.setVideoScale(_aspectRatio.value)
+            backend = created
+            currentVlcOptionsSignature = sig
+            _lastError.value = null
+            _engineState.value = PlaybackEngineState.IDLE
+
+            attachedLayout?.let { layout ->
+                if (layout.isAttachedToWindow && layout.width > 0 && layout.height > 0) {
+                    runCatching {
+                        created.attachViews(layout, _aspectRatio.value)
+                    }.onFailure {
+                        Log.w(TAG, "Deferred attachViews failed: ${it.message}")
                     }
+                } else {
+                    attachedLayout = null
+                    attachVideoLayout(layout)
                 }
-                externalPlayerListener?.onVideoSizeChanged(videoSize)
             }
-
-            override fun onTracksChanged(tracks: Tracks) {
-                _availableQualities.value = PlayerTrackHelper.extractAvailableQualities(tracks)
-                val extractedSubs = PlayerTrackHelper.extractSubtitleTracks(tracks)
-                _availableSubtitles.value = extractedSubs
-                if (!_subtitlesDisabled.value) {
-                    _selectedSubtitleId.value = extractedSubs.firstOrNull { it.isSelected }?.id
-                        ?: _selectedSubtitleId.value
-                }
-                externalPlayerListener?.onTracksChanged(tracks)
+            if (pendingPlayWhenAttached && activeStream != null && created.areSurfacesReady()) {
+                pendingPlayWhenAttached = false
+                startMediaPlayerAndRestorePosition()
             }
-
-            override fun onPlayerError(error: PlaybackException) {
-                Log.w(TAG, "ExoPlayer error (${error.errorCodeName}): ${error.message}")
-                _lastError.value = error
-                _isPlaying.value = false
-                _isBuffering.value = false
-                externalPlayerListener?.onPlayerError(error)
-            }
+            true
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to initialize LibVLC: ${e.message}")
+            val failure = PlayerFailure(
+                kind = PlayerFailureKind.DECODER_FAILURE,
+                message = "Gagal menginisialisasi engine video LibVLC: ${e.message ?: "native error"}",
+                cause = e
+            )
+            _engineState.value = PlaybackEngineState.ERROR
+            _lastError.value = failure
+            false
         }
-
-        newPlayer.addListener(internalListener)
-        currentListener = internalListener
-        exoPlayer = newPlayer
-        _playerFlow.value = newPlayer
-        _lastError.value = null
-        applyTrackConstraints()
-
-        return newPlayer
     }
 
     @Synchronized
     fun configureOptions(
         hardwareAccel: Boolean,
         dataSaver: Boolean,
-        defaultQuality: String
+        subtitleStyle: String = subtitleStylePreference
     ) {
-        val accelChanged = hardwareAccel != hardwareAccelEnabled
+        val prevAccel = hardwareAccelEnabled
+        val prevStyle = subtitleStylePreference
+        hardwareAccelEnabled = hardwareAccel
         dataSaverEnabled = dataSaver
-        defaultTargetQuality = PlayerTrackHelper.normalizeQualityLabel(defaultQuality)
-        if (_currentQuality.value == "Auto" && defaultQuality.isNotBlank()) {
-            _currentQuality.value = defaultTargetQuality
-        }
-        if (accelChanged && exoPlayer != null) {
+        subtitleStylePreference = subtitleStyle
+
+        val styleChanged = prevStyle != subtitleStyle
+        val accelChanged = prevAccel != hardwareAccel
+        if ((styleChanged || accelChanged) && backend != null) {
+            val savedLayout = attachedLayout ?: pendingLayoutForAttach
             val savedStream = activeStream
-            val savedPos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
-            val wasPlaying = exoPlayer?.playWhenReady ?: true
-            val listener = externalPlayerListener
-            releasePlayer()
-            initializePlayer(emptyMap(), listener, hardwareAccel)
+            val savedPos = _currentPosition.value.coerceAtLeast(0L)
+            val wasPlaying = _isPlaying.value
+            val listener = externalListener
+            releasePlayer(keepExternalListener = true)
+            initializePlayer(
+                customHeaders = savedStream?.headers ?: emptyMap(),
+                listener = listener,
+                hardwareAccel = hardwareAccel,
+                dataSaver = dataSaver,
+                subtitleStyle = subtitleStyle
+            )
+            savedLayout?.let { attachVideoLayout(it) }
             if (savedStream != null) {
-                prepareStream(savedStream, playWhenReady = wasPlaying, startPositionMs = savedPos)
+                prepareStream(
+                    stream = savedStream,
+                    playWhenReady = wasPlaying,
+                    startPositionMs = savedPos,
+                    forceSoftwareDecoder = !hardwareAccel
+                )
             }
-        } else {
-            hardwareAccelEnabled = hardwareAccel
-            applyTrackConstraints()
         }
+    }
+
+    /**
+     * Mengikat [VLCVideoLayout] dengan aman hanya setelah view terpasang di window
+     * dan memiliki ukuran terukur (`width > 0 && height > 0`) untuk menghindari `Invalid surface size`.
+     */
+    @Synchronized
+    fun attachVideoLayout(layout: VLCVideoLayout) {
+        val activeBackend = backend
+        if (attachedLayout === layout && activeBackend != null && activeBackend.areViewsAttached()) {
+            if (pendingPlayWhenAttached && activeStream != null && activeBackend.areSurfacesReady()) {
+                pendingPlayWhenAttached = false
+                startMediaPlayerAndRestorePosition()
+            }
+            return
+        }
+
+        if (!layout.isAttachedToWindow) {
+            if (pendingLayoutForAttach === layout && pendingAttachListener != null) {
+                return
+            }
+            clearPendingAttachListener()
+            val listener = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    v.removeOnAttachStateChangeListener(this)
+                    if (pendingLayoutForAttach === layout) {
+                        pendingAttachListener = null
+                        pendingLayoutForAttach = null
+                        attachVideoLayout(layout)
+                    }
+                }
+
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            }
+            pendingLayoutForAttach = layout
+            pendingAttachListener = listener
+            layout.addOnAttachStateChangeListener(listener)
+            return
+        }
+
+        if (layout.width <= 0 || layout.height <= 0) {
+            if (pendingLayoutForAttach === layout && pendingLayoutChangeListener != null) {
+                return
+            }
+            clearPendingAttachListener()
+            val layoutListener = object : View.OnLayoutChangeListener {
+                override fun onLayoutChange(
+                    v: View,
+                    left: Int,
+                    top: Int,
+                    right: Int,
+                    bottom: Int,
+                    oldLeft: Int,
+                    oldTop: Int,
+                    oldRight: Int,
+                    oldBottom: Int
+                ) {
+                    val w = right - left
+                    val h = bottom - top
+                    if (v.isAttachedToWindow && w > 0 && h > 0) {
+                        v.removeOnLayoutChangeListener(this)
+                        if (pendingLayoutForAttach === layout) {
+                            pendingLayoutChangeListener = null
+                            pendingLayoutForAttach = null
+                            attachVideoLayout(layout)
+                        }
+                    }
+                }
+            }
+            pendingLayoutForAttach = layout
+            pendingLayoutChangeListener = layoutListener
+            layout.addOnLayoutChangeListener(layoutListener)
+            return
+        }
+
+        clearPendingAttachListener()
+        if (activeBackend == null) {
+            attachedLayout = layout
+            return
+        }
+        if (attachedLayout !== layout || !activeBackend.areViewsAttached()) {
+            runCatching { activeBackend.detachViews() }
+            runCatching {
+                activeBackend.attachViews(layout, _aspectRatio.value)
+                attachedLayout = layout
+                Log.d(TAG, "Attached VLCVideoLayout (${layout.width}x${layout.height}, TextureView mode)")
+            }.onFailure { err ->
+                Log.e(TAG, "attachViews failed: ${err.message}")
+            }
+        }
+
+        if (pendingPlayWhenAttached && activeStream != null) {
+            if (activeBackend.areSurfacesReady()) {
+                pendingPlayWhenAttached = false
+                startMediaPlayerAndRestorePosition()
+            } else {
+                Log.d(TAG, "Views attached, waiting for SurfaceTexture creation before play()")
+            }
+        }
+    }
+
+    /**
+     * Melepaskan [VLCVideoLayout] secara aman HANYA jika layout tersebut adalah pemilik attachment aktif
+     * (mencegah layar hitam saat transisi portrait <-> fullscreen Dialog).
+     */
+    @Synchronized
+    fun detachVideoLayout(layout: VLCVideoLayout) {
+        if (pendingLayoutForAttach === layout) {
+            clearPendingAttachListener()
+        }
+        if (attachedLayout === layout) {
+            runCatching { backend?.detachViews() }
+            attachedLayout = null
+            Log.d(TAG, "Detached VLCVideoLayout cleanly")
+        }
+    }
+
+    private fun clearPendingAttachListener() {
+        val layout = pendingLayoutForAttach
+        val attachListener = pendingAttachListener
+        if (layout != null && attachListener != null) {
+            layout.removeOnAttachStateChangeListener(attachListener)
+        }
+        val layoutListener = pendingLayoutChangeListener
+        if (layout != null && layoutListener != null) {
+            layout.removeOnLayoutChangeListener(layoutListener)
+        }
+        pendingLayoutForAttach = null
+        pendingAttachListener = null
+        pendingLayoutChangeListener = null
     }
 
     @Synchronized
     fun prepareStream(
         stream: ResolvedStream,
         playWhenReady: Boolean = true,
-        startPositionMs: Long = 0L
+        startPositionMs: Long = 0L,
+        forceSoftwareDecoder: Boolean = false
     ): Result<Unit> {
-        val p = exoPlayer ?: initializePlayer(
-            customHeaders = stream.headers,
-            externalListener = externalPlayerListener,
-            hardwareAccel = hardwareAccelEnabled
-        )
-        val safeStartMs = startPositionMs.coerceAtLeast(0L)
+        val useHw = hardwareAccelEnabled && !forceSoftwareDecoder
+        forceSoftwareDecoderForCurrentStream = forceSoftwareDecoder
+        _usingSoftwareDecoder.value = !useHw
+
+        if (backend == null) {
+            val initialized = initializePlayer(
+                customHeaders = stream.headers,
+                listener = externalListener,
+                hardwareAccel = useHw
+            )
+            if (!initialized) {
+                return Result.failure(
+                    IllegalStateException(_lastError.value?.message ?: "LibVLC belum siap")
+                )
+            }
+        }
+
+        val activeBackend = backend ?: return Result.failure(IllegalStateException("LibVLC backend null"))
+
+        cancelWatchdogs()
+        hasNotifiedEnded = false
         activeStream = stream
+        pendingStartPositionMs = startPositionMs.coerceAtLeast(0L)
+        pendingPlayWhenAttached = false
+
         _lastError.value = null
-        _availableQualities.value = listOf("Auto")
+        _isPlaying.value = false
+        _isBuffering.value = true
+        _bufferingPercent.value = 0
+        _engineState.value = PlaybackEngineState.OPENING
+        _voutCount.value = 0
+        _hasVideoTrack.value = false
+        _hasAudioTrack.value = false
+        _isAudioOnly.value = false
+        _noVideoOutputDetected.value = false
+        _trackMetadata.value = VlcTrackMetadata()
+        _actualVideoResolution.value = ""
+        _availableAudioTracks.value = emptyList()
+        _selectedAudioTrackId.value = null
         _availableSubtitles.value = emptyList()
         _selectedSubtitleId.value = null
-        _actualVideoResolution.value = ""
-        _currentQuality.value = defaultTargetQuality
         _duration.value = 0L
-        _currentPosition.value = safeStartMs
-        _bufferedPosition.value = safeStartMs
+        _currentPosition.value = pendingStartPositionMs
 
-        try {
-            val safeLogUrl = redactUrl(stream.url)
+        return try {
+            val useProxy = LocalStreamProxy.requiresProxy(stream)
+            val playbackUrl = if (useProxy) {
+                val effectivePolicy = if (stream.requestPolicy == RequestPolicy() && stream.headers.isNotEmpty()) {
+                    RequestPolicy.fromMap(stream.headers, stream.originalIframeUrl ?: stream.url)
+                } else {
+                    stream.requestPolicy
+                }
+                localProxy.registerPolicy(effectivePolicy)
+                val stage = if (stream.isHls) "manifest" else "segment"
+                localProxy.proxyUrlFor(stream.url, stage)
+            } else {
+                stream.url
+            }
+
             Log.d(
                 TAG,
-                "Preparing ResolvedStream: $safeLogUrl (protocol=${stream.protocol}, container=${stream.container}, startMs=$safeStartMs)"
-            )
-            p.stop()
-            p.clearMediaItems()
-
-            val mediaItem = PlayerTrackHelper.buildMediaItem(stream)
-            val userAgent = stream.requestPolicy.userAgent?.takeIf { it.isNotBlank() }
-                ?: stream.headers["User-Agent"]?.takeIf { it.isNotBlank() }
-                ?: DEFAULT_USER_AGENT
-            val subtitleUrls = stream.subtitles.map { it.url }.toSet()
-
-            val baseHttpFactory = DefaultHttpDataSource.Factory()
-                .setUserAgent(userAgent)
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(25000)
-                .setReadTimeoutMs(25000)
-                .setTransferListener(bandwidthMeter)
-
-            val policyDataSourceFactory = PolicyAwareHttpDataSourceFactory(
-                baseFactory = baseHttpFactory,
-                requestPolicy = stream.requestPolicy,
-                subtitleUrls = subtitleUrls
+                "Preparing LibVLC stream: ${redactUrl(stream.url)} (proxy=$useProxy, hw=$useHw, protocol=${stream.protocol}, startMs=$pendingStartPositionMs)"
             )
 
-            val extractorsFactory = DefaultExtractorsFactory()
-                .setConstantBitrateSeekingEnabled(true)
+            val mediaOptions = PlayerTrackHelper.buildMediaOptions(
+                stream = stream,
+                effectivePlaybackUrl = playbackUrl,
+                useHardwareDecoder = useHw,
+                dataSaverEnabled = dataSaverEnabled
+            )
+            val externalSubtitles = PlayerTrackHelper.filterSafeExternalSubtitles(stream.subtitles)
+                .map { sub ->
+                    if (useProxy) localProxy.proxyUrlFor(sub.url, "subtitle") else sub.url
+                }
 
-            val mediaSource = DefaultMediaSourceFactory(appContext, extractorsFactory)
-                .setDataSourceFactory(policyDataSourceFactory)
-                .createMediaSource(mediaItem)
+            activeBackend.prepare(
+                playbackUrl = playbackUrl,
+                mediaOptions = mediaOptions,
+                externalSubtitleUrls = externalSubtitles,
+                subtitlesEnabled = !_subtitlesDisabled.value,
+                useHardwareDecoder = useHw,
+                playbackSpeed = currentPlaybackSpeed,
+                aspectRatio = _aspectRatio.value
+            )
 
-            p.setMediaSource(mediaSource, safeStartMs)
-            p.prepare()
-            p.setPlaybackSpeed(currentPlaybackSpeed)
-            applyTrackConstraints()
-            p.playWhenReady = playWhenReady
+            startLoadingTimeoutWatchdog()
+
             if (playWhenReady) {
-                p.play()
+                if ((attachedLayout != null || activeBackend.areViewsAttached()) && activeBackend.areSurfacesReady()) {
+                    startMediaPlayerAndRestorePosition()
+                } else {
+                    pendingPlayWhenAttached = true
+                    Log.d(TAG, "Deferring play() until VLCVideoLayout surface is ready")
+                }
             }
-            return Result.success(Unit)
+            Result.success(Unit)
         } catch (e: Exception) {
-            Log.e(TAG, "Error preparing media source: ${e.message}", e)
-            return Result.failure(e)
+            cancelWatchdogs()
+            Log.e(TAG, "Error preparing LibVLC media: ${e.message}")
+            val failure = PlayerFailure(
+                kind = PlayerFailureKind.MALFORMED_OR_UNSUPPORTED,
+                message = e.message ?: "Gagal menyiapkan sumber media LibVLC",
+                cause = e
+            )
+            _engineState.value = PlaybackEngineState.ERROR
+            _isBuffering.value = false
+            _lastError.value = failure
+            Result.failure(e)
+        }
+    }
+
+    private fun startMediaPlayerAndRestorePosition() {
+        val activeBackend = backend ?: return
+        val layout = attachedLayout
+        if (!activeBackend.areViewsAttached() &&
+            layout != null &&
+            layout.isAttachedToWindow &&
+            layout.width > 0 &&
+            layout.height > 0
+        ) {
+            runCatching { activeBackend.attachViews(layout, _aspectRatio.value) }
+        }
+        if (!activeBackend.areSurfacesReady()) {
+            pendingPlayWhenAttached = true
+            return
+        }
+        activeBackend.play()
+        activeBackend.rate = currentPlaybackSpeed
+        if (pendingStartPositionMs > 0L) {
+            val target = pendingStartPositionMs
+            runCatching { activeBackend.time = target }
         }
     }
 
@@ -392,9 +722,7 @@ class PlayerManager private constructor(context: Context) {
         candidate: StreamCandidate,
         playWhenReady: Boolean = true,
         startPositionMs: Long = 0L
-    ): Result<Unit> {
-        return prepareStream(candidate.toResolvedStream(), playWhenReady, startPositionMs)
-    }
+    ): Result<Unit> = prepareStream(candidate.toResolvedStream(), playWhenReady, startPositionMs)
 
     fun prepareMedia(mediaUrl: String, playWhenReady: Boolean = true): Result<Unit> {
         val protocol = ProtocolDetector.detect(mediaUrl, "", "")
@@ -404,141 +732,244 @@ class PlayerManager private constructor(context: Context) {
             StreamProtocol.PROGRESSIVE -> StreamMediaType.PROGRESSIVE
             else -> StreamMediaType.UNKNOWN
         }
-        val stream = ResolvedStream(
-            url = mediaUrl,
-            mediaType = mediaType,
-            protocol = protocol,
-            isDirectVideo = true
+        return prepareStream(
+            ResolvedStream(
+                url = mediaUrl,
+                mediaType = mediaType,
+                protocol = protocol,
+                isDirectVideo = true
+            ),
+            playWhenReady = playWhenReady
         )
-        return prepareStream(stream, playWhenReady)
     }
 
-    fun setVideoQuality(quality: String) {
-        _currentQuality.value = PlayerTrackHelper.normalizeQualityLabel(quality)
-        applyTrackConstraints()
-        Log.d(TAG, "Applied video quality constraint: ${_currentQuality.value} (dataSaver=$dataSaverEnabled)")
+    /**
+     * Dipakai internal dan juga untuk unit-test deterministik terhadap state machine diagnostik
+     * black-screen (Vout == 0, Audio-Only, Track metadata) tanpa membutuhkan native .so.
+     */
+    internal fun applyDiagnosticSnapshotForTest(
+        state: PlaybackEngineState,
+        vout: Int,
+        hasVideo: Boolean,
+        hasAudio: Boolean,
+        metadata: VlcTrackMetadata = VlcTrackMetadata()
+    ) {
+        _engineState.value = state
+        _voutCount.value = vout
+        _hasVideoTrack.value = hasVideo
+        _hasAudioTrack.value = hasAudio
+        _trackMetadata.value = metadata
+        _actualVideoResolution.value = metadata.resolutionLabel
+        evaluateVideoOutputAnomaly(emitFailure = true)
     }
 
-    fun selectSubtitle(trackId: String?) {
-        val disable = trackId.isNullOrBlank() || trackId.equals("off", ignoreCase = true)
+    private fun refreshTrackSnapshot(activeBackend: VlcBackend) {
+        val audioTracks = activeBackend.extractAudioTracks()
+        val subTracks = activeBackend.extractSubtitleTracks()
+        val meta = activeBackend.extractVideoMetadata()
+        val videoTrackCount = activeBackend.videoTrackCount()
+
+        _availableAudioTracks.value = audioTracks
+        _selectedAudioTrackId.value = audioTracks.firstOrNull { it.isSelected }?.id
+            ?: _selectedAudioTrackId.value
+        _availableSubtitles.value = subTracks
+        if (!_subtitlesDisabled.value) {
+            _selectedSubtitleId.value = subTracks.firstOrNull { it.isSelected }?.id
+                ?: _selectedSubtitleId.value
+        }
+
+        _hasAudioTrack.value = audioTracks.isNotEmpty()
+        _hasVideoTrack.value = videoTrackCount > 0 || meta.videoHeight > 0 || _voutCount.value > 0
+        _trackMetadata.value = meta
+        if (meta.resolutionLabel.isNotBlank()) {
+            _actualVideoResolution.value = meta.resolutionLabel
+        }
+    }
+
+    private fun startLoadingTimeoutWatchdog() {
+        loadingTimeoutJob?.cancel()
+        loadingTimeoutJob = watchdogScope.launch {
+            delay(LOADING_TIMEOUT_MS)
+            val state = _engineState.value
+            val stillLoading = state == PlaybackEngineState.OPENING || state == PlaybackEngineState.BUFFERING
+            if (stillLoading && _voutCount.value == 0) {
+                val upstreamFailure = localProxy.consumeLastUpstreamFailure()
+                val failure = if (upstreamFailure != null) {
+                    PlayerFailure(
+                        kind = PlayerFailureKind.HTTP_ERROR,
+                        message = "Server mengembalikan HTTP ${upstreamFailure.statusCode}",
+                        httpStatusCode = upstreamFailure.statusCode
+                    )
+                } else {
+                    PlayerFailure(
+                        kind = PlayerFailureKind.LOADING_TIMEOUT,
+                        message = "Timeout memuat stream video setelah ${LOADING_TIMEOUT_MS / 1000} detik."
+                    )
+                }
+                Log.w(TAG, "Loading timeout watchdog triggered: ${failure.message}")
+                _engineState.value = PlaybackEngineState.ERROR
+                _isBuffering.value = false
+                _isPlaying.value = false
+                _lastError.value = failure
+                runCatching { backend?.stop() }
+                externalListener?.onPlaybackFailure(failure)
+            }
+        }
+    }
+
+    private fun startVoutWatchdog() {
+        voutWatchdogJob?.cancel()
+        voutWatchdogJob = watchdogScope.launch {
+            delay(VOUT_WATCHDOG_MS)
+            if (_engineState.value == PlaybackEngineState.PLAYING && _voutCount.value == 0) {
+                backend?.let { refreshTrackSnapshot(it) }
+                evaluateVideoOutputAnomaly(emitFailure = true)
+            }
+        }
+    }
+
+    private fun evaluateVideoOutputAnomaly(emitFailure: Boolean) {
+        val vout = _voutCount.value
+        val hasVideo = _hasVideoTrack.value
+        val hasAudio = _hasAudioTrack.value
+
+        if (vout > 0) {
+            _noVideoOutputDetected.value = false
+            _isAudioOnly.value = false
+            return
+        }
+
+        if (!hasVideo && hasAudio) {
+            _isAudioOnly.value = true
+            _noVideoOutputDetected.value = true
+            Log.w(TAG, "Detected AUDIO_ONLY stream (hasVideo=false, hasAudio=true, vout=0)")
+            if (emitFailure) {
+                val failure = PlayerFailure(
+                    kind = PlayerFailureKind.AUDIO_ONLY,
+                    message = "Stream hanya berisi track audio tanpa gambar video."
+                )
+                _lastError.value = failure
+                externalListener?.onPlaybackFailure(failure)
+            }
+        } else {
+            _noVideoOutputDetected.value = true
+            Log.w(TAG, "Detected NO_VIDEO_OUTPUT (Playing with vout=0, hasVideo=$hasVideo, hasAudio=$hasAudio)")
+            if (emitFailure) {
+                val failure = PlayerFailure(
+                    kind = PlayerFailureKind.NO_VIDEO_OUTPUT,
+                    message = "Audio berjalan tetapi gambar video tidak tampil (No Video Output)."
+                )
+                _lastError.value = failure
+                externalListener?.onPlaybackFailure(failure)
+            }
+        }
+    }
+
+    private fun cancelWatchdogs() {
+        loadingTimeoutJob?.cancel()
+        loadingTimeoutJob = null
+        voutWatchdogJob?.cancel()
+        voutWatchdogJob = null
+    }
+
+    fun selectAudioTrack(trackId: Int) {
+        val activeBackend = backend ?: return
+        runCatching {
+            activeBackend.setAudioTrack(trackId)
+            _selectedAudioTrackId.value = trackId
+            refreshTrackSnapshot(activeBackend)
+        }.onFailure {
+            Log.w(TAG, "Failed selecting audio track $trackId: ${it.message}")
+        }
+    }
+
+    fun selectSubtitle(trackId: Int?) {
+        val activeBackend = backend
+        val disable = trackId == null || trackId < 0
         _subtitlesDisabled.value = disable
         _selectedSubtitleId.value = if (disable) null else trackId
-        applyTrackConstraints()
-        Log.d(TAG, "Subtitle selection updated: disabled=$disable, trackId=$trackId")
-    }
-
-    private fun applyTrackConstraints() {
-        val p = exoPlayer ?: return
-        val currentTracks = runCatching { p.currentTracks }.getOrNull()
-        p.trackSelectionParameters = PlayerTrackHelper.buildTrackSelectionParameters(
-            current = p.trackSelectionParameters,
-            qualityLabel = _currentQuality.value,
-            dataSaverEnabled = dataSaverEnabled,
-            subtitlesDisabled = _subtitlesDisabled.value,
-            tracks = currentTracks,
-            selectedSubtitleTrackId = _selectedSubtitleId.value
-        )
-    }
-
-    fun getEstimatedBitrateMbps(): Float {
-        val bps = bandwidthMeter.bitrateEstimate
-        if (bps <= 0L) return 0f
-        return bps.toFloat() / 1_000_000f
-    }
-
-    fun getFormattedBandwidthSpeed(): String {
-        val mbps = getEstimatedBitrateMbps()
-        return if (mbps > 0.05f) {
-            String.format(Locale.US, "%.1f Mbps", mbps)
-        } else {
-            _currentQuality.value
+        if (activeBackend != null) {
+            runCatching {
+                activeBackend.setSubtitleTrack(if (disable) -1 else trackId!!)
+                refreshTrackSnapshot(activeBackend)
+            }.onFailure {
+                Log.w(TAG, "Failed selecting subtitle track $trackId: ${it.message}")
+            }
         }
     }
 
-    fun retryPlayback(onReResolveRequired: (() -> Unit)? = null) {
-        val current = activeStream
-        val lastErr = _lastError.value
-        val isAuthError = lastErr?.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+    fun setAspectRatio(ratio: PlayerAspectRatio) {
+        _aspectRatio.value = ratio
+        runCatching { backend?.setVideoScale(ratio) }
+    }
 
-        if (isAuthError && onReResolveRequired != null) {
-            Log.i(TAG, "Auth error detected on retry: triggering fresh re-resolve...")
-            onReResolveRequired()
-        } else if (current != null) {
-            val pos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
-            prepareStream(current, playWhenReady = true, startPositionMs = pos)
-        } else {
-            exoPlayer?.prepare()
-            exoPlayer?.play()
-        }
+    fun cycleAspectRatio(): PlayerAspectRatio {
+        val next = _aspectRatio.value.next()
+        setAspectRatio(next)
+        return next
     }
 
     fun togglePlayPause() {
-        exoPlayer?.let { p ->
-            if (p.isPlaying) p.pause() else p.play()
-        }
+        val activeBackend = backend ?: return
+        if (activeBackend.isPlaying) pausePlayer() else playPlayer()
     }
 
     fun pausePlayer() {
-        try {
-            exoPlayer?.pause()
+        runCatching {
+            backend?.pause()
             _isPlaying.value = false
-        } catch (e: Exception) {
-            Log.e(TAG, "Error pausing player: ${e.message}", e)
+            if (_engineState.value == PlaybackEngineState.PLAYING) {
+                _engineState.value = PlaybackEngineState.PAUSED
+            }
+        }.onFailure {
+            Log.e(TAG, "Error pausing LibVLC player: ${it.message}")
         }
     }
 
     fun pause() = pausePlayer()
 
     fun playPlayer() {
-        try {
-            exoPlayer?.play()
-            _isPlaying.value = true
-        } catch (e: Exception) {
-            Log.e(TAG, "Error resuming player: ${e.message}", e)
+        val activeBackend = backend ?: return
+        runCatching {
+            if ((attachedLayout != null || activeBackend.areViewsAttached()) && activeBackend.areSurfacesReady()) {
+                activeBackend.play()
+                _isPlaying.value = true
+            } else {
+                pendingPlayWhenAttached = true
+            }
+        }.onFailure {
+            Log.e(TAG, "Error resuming LibVLC player: ${it.message}")
         }
     }
 
     fun play() = playPlayer()
 
     fun seekTo(positionMs: Long) {
-        val p = exoPlayer ?: return
-        try {
-            val rawDuration = p.duration
-            val clampedPosition = if (rawDuration != C.TIME_UNSET && rawDuration > 0L) {
-                positionMs.coerceIn(0L, rawDuration)
-            } else {
-                positionMs.coerceAtLeast(0L)
-            }
-            p.seekTo(clampedPosition)
-            _currentPosition.value = clampedPosition
-        } catch (e: Exception) {
-            Log.e(TAG, "Error seeking player: ${e.message}", e)
+        val activeBackend = backend ?: return
+        runCatching {
+            val dur = _duration.value
+            val clamped = if (dur > 0L) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
+            activeBackend.time = clamped
+            _currentPosition.value = clamped
+        }.onFailure {
+            Log.e(TAG, "Error seeking LibVLC player: ${it.message}")
         }
     }
 
     fun setPlaybackSpeed(speed: Float) {
         currentPlaybackSpeed = speed.coerceIn(0.25f, 2.0f)
-        exoPlayer?.let { p ->
-            try {
-                p.setPlaybackSpeed(currentPlaybackSpeed)
-            } catch (e: Exception) {
-                Log.e(TAG, "Error setting playback speed: ${e.message}", e)
-            }
-        }
+        runCatching { backend?.rate = currentPlaybackSpeed }
+            .onFailure { Log.e(TAG, "Error setting playback speed: ${it.message}") }
     }
 
     fun syncPlaybackProgress(): Pair<Long, Long> {
-        val p = exoPlayer ?: return _currentPosition.value to _duration.value
-        val pos = p.currentPosition.coerceAtLeast(0L)
-        val dur = p.duration.takeIf { it != C.TIME_UNSET }?.coerceAtLeast(0L) ?: _duration.value
-        val buf = p.bufferedPosition.coerceAtLeast(pos)
+        val activeBackend = backend ?: return _currentPosition.value to _duration.value
+        val pos = runCatching { activeBackend.time.coerceAtLeast(0L) }.getOrDefault(_currentPosition.value)
+        val dur = runCatching { activeBackend.length.takeIf { it > 0L } }.getOrNull() ?: _duration.value
         _currentPosition.value = pos
         _duration.value = dur
-        _bufferedPosition.value = buf
         return pos to dur
     }
-
-    fun updatePosition(): Long = syncPlaybackProgress().first
 
     fun attachLifecycle(lifecycleOwner: LifecycleOwner) {
         detachLifecycle()
@@ -561,42 +992,50 @@ class PlayerManager private constructor(context: Context) {
 
     fun detachLifecycle() {
         currentLifecycleOwner?.let { owner ->
-            lifecycleObserver?.let { obs ->
-                owner.lifecycle.removeObserver(obs)
-            }
+            lifecycleObserver?.let { obs -> owner.lifecycle.removeObserver(obs) }
         }
         currentLifecycleOwner = null
         lifecycleObserver = null
     }
 
     @Synchronized
-    fun releasePlayer() {
-        exoPlayer?.let { p ->
-            try {
-                Log.d(TAG, "Explicitly releasing ExoPlayer instance...")
-                currentListener?.let { l -> p.removeListener(l) }
-                currentListener = null
-                p.stop()
-                p.clearMediaItems()
-                p.release()
-                Log.d(TAG, "ExoPlayer instance cleanly released")
-            } catch (e: Exception) {
-                Log.e(TAG, "Error releasing ExoPlayer: ${e.message}", e)
-            } finally {
-                exoPlayer = null
-                _playerFlow.value = null
-                activeStream = null
-                _isPlaying.value = false
-                _isBuffering.value = false
-                _playbackState.value = Player.STATE_IDLE
-                _duration.value = 0L
-                _currentPosition.value = 0L
-                _bufferedPosition.value = 0L
-                _actualVideoResolution.value = ""
-                _availableQualities.value = listOf("Auto")
-                _availableSubtitles.value = emptyList()
-                _selectedSubtitleId.value = null
-            }
+    fun releasePlayer(keepExternalListener: Boolean = false) {
+        cancelWatchdogs()
+        clearPendingAttachListener()
+        pendingPlayWhenAttached = false
+        pendingStartPositionMs = 0L
+
+        backend?.let { activeBackend ->
+            Log.d(TAG, "Releasing LibVLC backend...")
+            activeBackend.release()
         }
+        attachedLayout = null
+        backend = null
+        currentVlcOptionsSignature = ""
+
+        localProxy.stop()
+
+        if (!keepExternalListener) {
+            externalListener = null
+        }
+
+        activeStream = null
+        _engineState.value = PlaybackEngineState.IDLE
+        _isPlaying.value = false
+        _isBuffering.value = false
+        _bufferingPercent.value = 0
+        _duration.value = 0L
+        _currentPosition.value = 0L
+        _voutCount.value = 0
+        _hasVideoTrack.value = false
+        _hasAudioTrack.value = false
+        _isAudioOnly.value = false
+        _noVideoOutputDetected.value = false
+        _trackMetadata.value = VlcTrackMetadata()
+        _actualVideoResolution.value = ""
+        _availableAudioTracks.value = emptyList()
+        _selectedAudioTrackId.value = null
+        _availableSubtitles.value = emptyList()
+        _selectedSubtitleId.value = null
     }
 }

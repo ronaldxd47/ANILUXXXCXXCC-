@@ -37,7 +37,7 @@ import androidx.compose.ui.unit.sp
 fun WebPlayerTopBar(
     isFullscreen: Boolean,
     onBack: () -> Unit,
-    onSwitchToExo: () -> Unit,
+    onSwitchToNative: () -> Unit,
     onReload: () -> Unit,
     onOpenServerSelector: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -100,9 +100,9 @@ fun WebPlayerTopBar(
             Box(
                 modifier = Modifier
                     .defaultMinSize(minHeight = 48.dp)
-                    .clickable(onClick = onSwitchToExo)
+                    .clickable(onClick = onSwitchToNative)
                     .padding(horizontal = 2.dp)
-                    .testTag("web_player_switch_exo_btn"),
+                    .testTag("web_player_switch_native_btn"),
                 contentAlignment = Alignment.Center
             ) {
                 Box(
@@ -114,12 +114,12 @@ fun WebPlayerTopBar(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Filled.FlashOn,
-                            contentDescription = "Beralih ke ExoPlayer",
+                            contentDescription = "Beralih ke LibVLC",
                             tint = Color.White,
                             modifier = Modifier.size(13.dp)
                         )
                         Spacer(modifier = Modifier.width(3.dp))
-                        Text("ExoPlayer", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("LibVLC", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -174,7 +174,7 @@ fun WebPlayerTopBar(
 @Composable
 fun WebPlayerCrashOverlay(
     onReloadWeb: () -> Unit,
-    onSwitchToExo: () -> Unit,
+    onSwitchToNative: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Box(
@@ -213,12 +213,12 @@ fun WebPlayerCrashOverlay(
                         .clip(RoundedCornerShape(8.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-                        .clickable(onClick = onSwitchToExo)
+                        .clickable(onClick = onSwitchToNative)
                         .padding(horizontal = 16.dp, vertical = 12.dp)
-                        .testTag("web_player_crash_exo_btn"),
+                        .testTag("web_player_crash_native_btn"),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("Ganti ke ExoPlayer", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Ganti ke LibVLC", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

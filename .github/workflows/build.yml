@@ -36,17 +36,7 @@ jobs:
           gradle-version: '9.3.1'
 
       - name: Run Offline Unit & Robolectric Tests
-        run: >
-          gradle :app:testDebugUnitTest
-          --tests "com.example.PlaybackPipelineTest"
-          --tests "com.example.PlaybackControllerAndUiTest"
-          --tests "com.example.ScraperTest.test day*"
-          --tests "com.example.ScraperTest.test cloudflare*"
-          --tests "com.example.ScraperTest.test animestream*"
-          --tests "com.example.ScraperTest.test schedule*"
-          --tests "com.example.ScraperTest.test episode*"
-          --tests "com.example.ScraperTest.test cancellation*"
-          --tests "com.example.ScraperTest.test mal*"
+        run: gradle :app:testDebugUnitTest
 
       - name: Run Android Lint
         run: gradle :app:lintDebug

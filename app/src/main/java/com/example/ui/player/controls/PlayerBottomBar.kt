@@ -1,6 +1,5 @@
 package com.example.ui.player.controls
 
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FitScreen
@@ -41,8 +41,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
+import com.example.playback.EpisodeChapterMarker
+import com.example.playback.PlayerAspectRatio
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CrimsonPrimary
 import com.example.ui.theme.ObsidianSurfaceElevated
@@ -53,10 +53,10 @@ import com.example.utils.FormatUtils
 import kotlin.math.abs
 
 /**
- * Bottom bar overlay player: floating scrub preview pill, layered buffered seekbar,
- * timestamp mono, +85d Skip Intro, quick CC toggle, speed chip, server & aspek rasio, dan fullscreen.
+ * Bottom bar overlay player untuk LibVLC:
+ * floating scrub preview pill, chapter markers, timestamp mono, Skip Intro/Outro,
+ * toggle Subtitle CC, chip Audio Track (bila multi-audio), speed chip, server & rasio layar, serta fullscreen.
  */
-@OptIn(UnstableApi::class)
 @Composable
 internal fun PlayerBottomBar(
     currentPosition: Long,
@@ -64,17 +64,19 @@ internal fun PlayerBottomBar(
     duration: Long,
     playbackSpeed: Float,
     currentServerName: String,
-    resizeMode: Int,
+    aspectRatio: PlayerAspectRatio,
     isFullscreen: Boolean,
     showSkipIntro: Boolean,
     skipChapterLabel: String = "+85d",
-    chapterMarkers: List<com.example.playback.EpisodeChapterMarker> = emptyList(),
+    chapterMarkers: List<EpisodeChapterMarker> = emptyList(),
     hasSubtitles: Boolean,
     subtitlesEnabled: Boolean,
+    audioTrackCount: Int = 0,
     onSeek: (Long) -> Unit,
     onScrubStateChanged: (Boolean) -> Unit = {},
     onSkipIntro: () -> Unit,
     onToggleSubtitle: () -> Unit,
+    onOpenAudioTracks: () -> Unit = {},
     onPlaybackSpeedCycle: () -> Unit,
     onServerSelectorClick: () -> Unit,
     onToggleAspectRatio: () -> Unit,
@@ -84,7 +86,9 @@ internal fun PlayerBottomBar(
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
     val playbackFraction = if (duration > 0L) (currentPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f
-    val bufferedFraction = if (duration > 0L) (bufferedPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    val bufferedFraction = if (duration > 0L && bufferedPosition > 0L) {
+        (bufferedPosition.toFloat() / duration).coerceIn(0f, 1f)
+    } else 0f
     val displayedFraction = if (isScrubbing) scrubFraction else playbackFraction
     val displayedPositionMs = if (isScrubbing && duration > 0L) {
         (scrubFraction * duration).toLong().coerceIn(0L, duration)
@@ -105,7 +109,7 @@ internal fun PlayerBottomBar(
             )
             .padding(
                 horizontal = if (isFullscreen) 14.dp else 8.dp,
-                vertical = if (isFullscreen) 6.dp else 2.dp
+                vertical = if (isFullscreen) 6.dp else 0.dp
             )
     ) {
         AnimatedVisibility(
@@ -194,6 +198,7 @@ internal fun PlayerBottomBar(
 
             Slider(
                 value = displayedFraction,
+                enabled = duration > 0L,
                 onValueChange = { frac ->
                     if (!isScrubbing) {
                         isScrubbing = true
@@ -230,7 +235,8 @@ internal fun PlayerBottomBar(
                 color = TextPrimary,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontSize = if (isFullscreen) 11.sp else 10.sp
-                )
+                ),
+                modifier = Modifier.testTag("player_time_label")
             )
 
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -239,7 +245,7 @@ internal fun PlayerBottomBar(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clickable(onClick = onSkipIntro)
-                            .padding(horizontal = 4.dp)
+                            .padding(horizontal = 3.dp)
                             .testTag("player_skip_intro_btn"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -274,7 +280,7 @@ internal fun PlayerBottomBar(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clickable(onClick = onToggleSubtitle)
-                            .padding(horizontal = 4.dp)
+                            .padding(horizontal = 3.dp)
                             .testTag("player_subtitle_btn"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -303,11 +309,34 @@ internal fun PlayerBottomBar(
                     }
                 }
 
+                if (isFullscreen && audioTrackCount > 1) {
+                    IconButton(
+                        onClick = onOpenAudioTracks,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("player_audio_btn")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .background(Color.White.copy(alpha = 0.14f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Audiotrack,
+                                contentDescription = "Track Audio",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+
                 Box(
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clickable(onClick = onPlaybackSpeedCycle)
-                        .padding(horizontal = 4.dp)
+                        .padding(horizontal = 3.dp)
                         .testTag("player_speed_btn"),
                     contentAlignment = Alignment.Center
                 ) {
@@ -332,7 +361,7 @@ internal fun PlayerBottomBar(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clickable(onClick = onServerSelectorClick)
-                            .padding(horizontal = 4.dp)
+                            .padding(horizontal = 3.dp)
                             .testTag("player_server_btn"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -375,12 +404,12 @@ internal fun PlayerBottomBar(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = when (resizeMode) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> Icons.Filled.ZoomOutMap
-                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> Icons.Filled.FitScreen
+                                imageVector = when (aspectRatio) {
+                                    PlayerAspectRatio.FILL -> Icons.Filled.ZoomOutMap
+                                    PlayerAspectRatio.FIT_SCREEN -> Icons.Filled.FitScreen
                                     else -> Icons.Filled.AspectRatio
                                 },
-                                contentDescription = "Aspek Rasio",
+                                contentDescription = "Aspek Rasio: ${aspectRatio.label}",
                                 tint = TextPrimary,
                                 modifier = Modifier.size(16.dp)
                             )

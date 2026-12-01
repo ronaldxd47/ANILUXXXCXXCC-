@@ -265,7 +265,7 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingNavRow(
                     title = "Kualitas Bawaan",
-                    subtitle = "Resolusi target pada ExoPlayer",
+                    subtitle = "Preferensi resolusi mirror & tautan unduhan",
                     valueText = playbackPrefs.defaultQuality,
                     valueColor = MaterialTheme.colorScheme.primary,
                     onClick = { showQualityPickerDialog = true }
@@ -280,8 +280,8 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
-                    title = "Decoder Ekstensi Media3",
-                    subtitle = "Izinkan fallback ke decoder ekstensi bila decoder utama bermasalah",
+                    title = "Akselerasi Hardware LibVLC",
+                    subtitle = "Gunakan decoder hardware perangkat (matikan bila layar hitam)",
                     checked = playbackPrefs.hardwareAccel,
                     switchTag = "profile_extension_decoder_switch",
                     onCheckedChange = { viewModel.setHardwareAccel(it) }

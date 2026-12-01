@@ -2,18 +2,16 @@ package com.example.playback
 
 import android.content.Context
 import android.util.Log
-import androidx.annotation.OptIn
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.util.UnstableApi
 import com.example.data.stream.ResolvedStream
+import com.example.data.stream.StreamMediaType
 import com.example.data.stream.StreamResolver
 import com.example.data.stream.model.PlaybackDiagnostics
-import com.example.data.stream.model.StreamCandidate
 import com.example.playback.router.PlaybackRouter
 import com.example.ui.PlaybackAction
 import com.example.ui.PlaybackEngine
 import com.example.ui.PlaybackErrorClassifier
 import com.example.ui.PlaybackSession
+import com.example.ui.PlayerFailure
 import com.example.ui.PlayerManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -28,14 +26,14 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * State tunggal yang terkoordinasi untuk mengendalikan siklus resolusi,
- * tahap pipeline, routing (ExoPlayer vs WebView), diagnostik tersanitasi, serta error recovery.
+ * tahap pipeline, routing (LibVLC vs WebView), diagnostik tersanitasi, serta error recovery.
  */
 data class PlaybackUiState(
     val activeEmbedUrl: String = "",
     val currentServerName: String = "Server",
     val isResolving: Boolean = false,
     val pipelineStageLabel: String = "Menyiapkan sumber stream...",
-    val activeEngine: PlaybackEngine = PlaybackEngine.EXO,
+    val activeEngine: PlaybackEngine = PlaybackEngine.VLC,
     val resolvedStream: ResolvedStream? = null,
     val session: PlaybackSession = PlaybackSession(streamUrl = "", serverName = ""),
     val diagnosticsSummary: String = "",
@@ -44,11 +42,12 @@ data class PlaybackUiState(
     val fallbackPreferIframe: Boolean = false
 )
 
-@OptIn(UnstableApi::class)
 class PlaybackController(
     private val context: Context,
     private val playerManager: PlayerManager,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val candidatesResolver: suspend (Context, String, String) -> List<com.example.data.stream.model.StreamCandidate> =
+        { ctx, url, srv -> StreamResolver.resolveCandidates(ctx, url, srv) }
 ) {
     companion object {
         private const val TAG = "PlaybackController"
@@ -77,7 +76,7 @@ class PlaybackController(
                 currentServerName = serverName,
                 isResolving = false,
                 pipelineStageLabel = "Server tidak tersedia",
-                activeEngine = PlaybackEngine.EXO,
+                activeEngine = PlaybackEngine.VLC,
                 hasPlaybackError = true,
                 playbackErrorMessage = "Link server stream belum tersedia. Silakan pilih server lain."
             )
@@ -91,25 +90,30 @@ class PlaybackController(
             currentServerName = serverName,
             isResolving = true,
             pipelineStageLabel = "Mencari sumber video...",
-            activeEngine = PlaybackEngine.EXO,
+            activeEngine = PlaybackEngine.VLC,
             session = PlaybackSession(
                 streamUrl = embedUrl,
                 serverName = serverName,
-                activeEngine = PlaybackEngine.EXO
+                activeEngine = PlaybackEngine.VLC
             )
         )
 
         activeTask = scope.launch {
             try {
                 _state.value = _state.value.copy(pipelineStageLabel = "Memeriksa format stream...")
-                val candidates = StreamResolver.resolveCandidates(context, embedUrl, serverName)
+                val candidates = candidatesResolver(context, embedUrl, serverName)
                 if (generationCounter.get() != gen) return@launch
 
                 val resolveDurationMs = (monotonicNowMs() - startNanoMs).coerceAtLeast(0L)
                 val topCandidate = candidates.firstOrNull()
                 val resolved = topCandidate?.toResolvedStream()
-                    ?: StreamResolver.resolve(context, embedUrl, serverName)
-                if (generationCounter.get() != gen) return@launch
+                    ?: ResolvedStream(
+                        url = embedUrl,
+                        mediaType = StreamMediaType.IFRAME,
+                        serverName = serverName,
+                        originalIframeUrl = embedUrl,
+                        isDirectVideo = false
+                    )
 
                 val targetEngine = topCandidate?.let { PlaybackRouter.route(it) }
                     ?: PlaybackRouter.route(resolved)
@@ -135,11 +139,11 @@ class PlaybackController(
                     currentCandidateIndex = 0
                 )
 
-                if (targetEngine == PlaybackEngine.EXO) {
+                if (targetEngine == PlaybackEngine.VLC) {
                     _state.value = _state.value.copy(
                         isResolving = false,
-                        pipelineStageLabel = "Menyiapkan pemutar...",
-                        activeEngine = PlaybackEngine.EXO,
+                        pipelineStageLabel = "Menyiapkan pemutar LibVLC...",
+                        activeEngine = PlaybackEngine.VLC,
                         resolvedStream = resolved,
                         session = initialSession,
                         diagnosticsSummary = diag,
@@ -147,7 +151,11 @@ class PlaybackController(
                         playbackErrorMessage = "",
                         fallbackPreferIframe = false
                     )
-                    val prepareRes = playerManager.prepareStream(resolved, playWhenReady = true, startPositionMs = resumePositionMs)
+                    val prepareRes = playerManager.prepareStream(
+                        stream = resolved,
+                        playWhenReady = true,
+                        startPositionMs = resumePositionMs
+                    )
                     if (prepareRes.isFailure) {
                         handlePrepareFailure(prepareRes.exceptionOrNull(), resumePositionMs)
                     }
@@ -193,9 +201,9 @@ class PlaybackController(
             val nextStream = nextCand.toResolvedStream()
             val targetEngine = PlaybackRouter.route(nextCand)
 
-            if (targetEngine == PlaybackEngine.EXO) {
+            if (targetEngine == PlaybackEngine.VLC) {
                 _state.value = _state.value.copy(
-                    activeEngine = PlaybackEngine.EXO,
+                    activeEngine = PlaybackEngine.VLC,
                     resolvedStream = nextStream,
                     session = session,
                     hasPlaybackError = false
@@ -231,15 +239,15 @@ class PlaybackController(
         } else {
             _state.value = currentState.copy(
                 hasPlaybackError = true,
-                playbackErrorMessage = lastCause?.message ?: "Gagal menyiapkan sumber media di pemutar"
+                playbackErrorMessage = lastCause?.message ?: "Gagal menyiapkan sumber media di LibVLC"
             )
         }
     }
 
-    fun handlePlayerError(error: PlaybackException, currentPositionMs: Long) {
+    fun handlePlayerFailure(failure: PlayerFailure, currentPositionMs: Long) {
         val currentState = _state.value
         val gen = generationCounter.get()
-        val action = PlaybackErrorClassifier.classify(error, currentState.session)
+        val action = PlaybackErrorClassifier.classify(failure, currentState.session)
 
         when (action) {
             is PlaybackAction.NextCandidate -> {
@@ -249,15 +257,19 @@ class PlaybackController(
                 val nextStream = action.candidate.toResolvedStream()
                 val targetEngine = PlaybackRouter.route(action.candidate)
 
-                if (targetEngine == PlaybackEngine.EXO) {
+                if (targetEngine == PlaybackEngine.VLC) {
                     _state.value = currentState.copy(
-                        activeEngine = PlaybackEngine.EXO,
+                        activeEngine = PlaybackEngine.VLC,
                         resolvedStream = nextStream,
                         session = nextSession,
                         hasPlaybackError = false,
                         playbackErrorMessage = ""
                     )
-                    val prep = playerManager.prepareCandidate(action.candidate, playWhenReady = true, startPositionMs = currentPositionMs)
+                    val prep = playerManager.prepareCandidate(
+                        action.candidate,
+                        playWhenReady = true,
+                        startPositionMs = currentPositionMs
+                    )
                     if (prep.isFailure) {
                         handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
                     }
@@ -278,13 +290,13 @@ class PlaybackController(
                 Log.i(TAG, "Recovery ReResolve: ${action.reason}")
                 activeTask?.cancel()
                 activeTask = scope.launch {
-                    _state.value = currentState.copy(
+                    _state.value = _state.value.copy(
                         isResolving = true,
                         pipelineStageLabel = "Memperbarui URL stream...",
                         hasPlaybackError = false
                     )
                     try {
-                        val candidates = StreamResolver.resolveCandidates(
+                        val candidates = candidatesResolver(
                             context,
                             currentState.activeEmbedUrl,
                             currentState.currentServerName
@@ -292,23 +304,32 @@ class PlaybackController(
                         if (generationCounter.get() != gen) return@launch
 
                         val fresh = candidates.firstOrNull()?.toResolvedStream()
-                            ?: StreamResolver.resolve(context, currentState.activeEmbedUrl, currentState.currentServerName)
-                        if (generationCounter.get() != gen) return@launch
+                            ?: ResolvedStream(
+                                url = currentState.activeEmbedUrl,
+                                mediaType = StreamMediaType.IFRAME,
+                                serverName = currentState.currentServerName,
+                                originalIframeUrl = currentState.activeEmbedUrl,
+                                isDirectVideo = false
+                            )
 
                         val updatedSession = currentState.session.recordReResolve(fresh).copy(
                             candidates = candidates.ifEmpty { currentState.session.candidates },
                             currentCandidateIndex = 0
                         )
                         val targetEngine = PlaybackRouter.route(fresh)
-                        if (targetEngine == PlaybackEngine.EXO) {
+                        if (targetEngine == PlaybackEngine.VLC) {
                             _state.value = _state.value.copy(
                                 isResolving = false,
-                                activeEngine = PlaybackEngine.EXO,
+                                activeEngine = PlaybackEngine.VLC,
                                 resolvedStream = fresh,
                                 session = updatedSession,
                                 hasPlaybackError = false
                             )
-                            val prep = playerManager.prepareStream(fresh, playWhenReady = true, startPositionMs = currentPositionMs)
+                            val prep = playerManager.prepareStream(
+                                stream = fresh,
+                                playWhenReady = true,
+                                startPositionMs = currentPositionMs
+                            )
                             if (prep.isFailure) {
                                 handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
                             }
@@ -338,16 +359,24 @@ class PlaybackController(
                 }
             }
 
-            is PlaybackAction.RetryExo -> {
-                Log.i(TAG, "Recovery RetryExo after ${action.delayMs}ms")
-                val updatedSession = currentState.session.recordExoAttempt()
+            is PlaybackAction.RetryNative -> {
+                Log.i(
+                    TAG,
+                    "Recovery RetryNative after ${action.delayMs}ms (forceSoftware=${action.forceSoftwareDecoder})"
+                )
+                val updatedSession = currentState.session.recordNativeAttempt(action.forceSoftwareDecoder)
                 _state.value = currentState.copy(session = updatedSession, hasPlaybackError = false)
                 activeTask?.cancel()
                 activeTask = scope.launch {
                     delay(action.delayMs)
                     if (generationCounter.get() != gen) return@launch
                     currentState.resolvedStream?.let { stream ->
-                        val prep = playerManager.prepareStream(stream, playWhenReady = true, startPositionMs = currentPositionMs)
+                        val prep = playerManager.prepareStream(
+                            stream = stream,
+                            playWhenReady = true,
+                            startPositionMs = currentPositionMs,
+                            forceSoftwareDecoder = action.forceSoftwareDecoder
+                        )
                         if (prep.isFailure) {
                             handlePrepareFailure(prep.exceptionOrNull(), currentPositionMs)
                         }
@@ -357,7 +386,12 @@ class PlaybackController(
 
             is PlaybackAction.FallbackToWeb -> {
                 Log.i(TAG, "Recovery FallbackToWeb: ${action.reason}")
-                val preferIframe = action.reason.contains("404") || action.reason.contains("410")
+                val currentStream = currentState.resolvedStream
+                val iframeUrl = currentStream?.originalIframeUrl.orEmpty()
+                val preferIframe = iframeUrl.isNotBlank() &&
+                    iframeUrl != currentStream?.url &&
+                    !iframeUrl.contains(".m3u8", ignoreCase = true) &&
+                    !iframeUrl.contains(".mp4", ignoreCase = true)
                 playerManager.pause()
                 _state.value = currentState.copy(
                     activeEngine = PlaybackEngine.WEBVIEW,
@@ -378,19 +412,34 @@ class PlaybackController(
         }
     }
 
-    fun retryManual(resumePositionMs: Long = 0L) {
+    fun retryManual(resumePositionMs: Long = 0L, forceSoftwareDecoder: Boolean = false) {
         val current = _state.value
+        if (forceSoftwareDecoder && current.resolvedStream != null) {
+            _state.value = current.copy(
+                hasPlaybackError = false,
+                playbackErrorMessage = "",
+                activeEngine = PlaybackEngine.VLC
+            )
+            playerManager.prepareStream(
+                stream = current.resolvedStream,
+                playWhenReady = true,
+                startPositionMs = resumePositionMs,
+                forceSoftwareDecoder = true
+            )
+            return
+        }
+
         val freshSession = PlaybackSession(
             streamUrl = current.activeEmbedUrl,
             serverName = current.currentServerName,
-            activeEngine = PlaybackEngine.EXO,
+            activeEngine = PlaybackEngine.VLC,
             resolvedStream = current.resolvedStream,
             candidates = current.session.candidates
         )
         _state.value = current.copy(
             hasPlaybackError = false,
             playbackErrorMessage = "",
-            activeEngine = PlaybackEngine.EXO,
+            activeEngine = PlaybackEngine.VLC,
             session = freshSession
         )
         startStream(current.activeEmbedUrl, current.currentServerName, resumePositionMs)
@@ -408,7 +457,7 @@ class PlaybackController(
         )
     }
 
-    fun switchToExoManual(resumePositionMs: Long = 0L) {
+    fun switchToNativeManual(resumePositionMs: Long = 0L) {
         startStream(_state.value.activeEmbedUrl, _state.value.currentServerName, resumePositionMs)
     }
 

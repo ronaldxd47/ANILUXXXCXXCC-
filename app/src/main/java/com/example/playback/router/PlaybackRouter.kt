@@ -8,7 +8,7 @@ import com.example.data.stream.model.StreamProtocol
 import com.example.ui.PlaybackEngine
 
 /**
- * Router terpusat untuk menentukan engine playback terbaik (Media3 ExoPlayer vs WebView Sandbox).
+ * Router terpusat untuk menentukan engine playback terbaik (LibVLC Native vs WebView Sandbox).
  * Menggunakan satu fungsi kanonik [routeDescriptor] agar keputusan routing untuk
  * [StreamCandidate] dan [ResolvedStream] selalu identik dan konsisten.
  */
@@ -55,8 +55,7 @@ object PlaybackRouter {
             return PlaybackEngine.WEBVIEW
         }
 
-        // Protokol yang modul Media3-nya tidak terpasang tidak boleh diklaim didukung native ExoPlayer
-        if (protocol == StreamProtocol.RTSP || protocol == StreamProtocol.SMOOTH_STREAMING) {
+        if (protocol == StreamProtocol.SMOOTH_STREAMING) {
             return PlaybackEngine.WEBVIEW
         }
 
@@ -67,13 +66,13 @@ object PlaybackRouter {
             lowerUrl.contains("youtu.be") ||
             lowerUrl.contains("blogger.com/video")
         ) {
-            return if (isDirectVideo && protocol.isNativeExoCompatible) PlaybackEngine.EXO else PlaybackEngine.WEBVIEW
+            return if (isDirectVideo && protocol.isNativeVlcCompatible) PlaybackEngine.VLC else PlaybackEngine.WEBVIEW
         }
 
-        if (protocol.isNativeExoCompatible || container.isDirectVideo) {
-            return PlaybackEngine.EXO
+        if (protocol.isNativeVlcCompatible || container.isDirectVideo) {
+            return PlaybackEngine.VLC
         }
 
-        return if (isDirectVideo) PlaybackEngine.EXO else PlaybackEngine.WEBVIEW
+        return if (isDirectVideo) PlaybackEngine.VLC else PlaybackEngine.WEBVIEW
     }
 }

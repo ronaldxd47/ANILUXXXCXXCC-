@@ -1,76 +1,79 @@
-# Anime & Donghua Streaming Platform (Android / Kotlin Compose)
+# Vibestream — Anime & Donghua Streaming App (Android / Kotlin Compose)
 
-Aplikasi streaming premium berkinerja tinggi yang dirancang khusus untuk penggemar Anime dan Donghua. Dibangun menggunakan paradigma pengembangan Android modern (Jetpack Compose, Material 3, Clean Architecture), aplikasi ini menyajikan pengalaman menonton yang sangat mulus, responsif, berkelas, bebas iklan eksternal, dan siap dimigrasi ke backend terpusat di masa depan.
-
----
-
-## 🚀 Fitur Utama & Keunggulan
-
-Aplikasi ini telah dioptimalkan secara mendalam dengan berbagai fungsionalitas canggih:
-
-### 1. Sistem Streaming Tanpa Gangguan Eksternal (Strictly Native)
-- **Zero External Overloading:** Menghapus seluruh tombol pengalihan browser luar ("Buka Eksternal", "Buka Browser"). Seluruh proses penayangan, pemilihan episode, dan pengelolaan media berjalan murni di dalam aplikasi demi menjaga keamanan data pengguna dari iklan pop-up berbahaya.
-- **Copy Link Manager:** Tautan unduhan media cermin (mirrors) disediakan melalui salinan aman langsung ke clipboard sistem agar dapat diputar atau diunduh memakai external manager pilihan pengguna secara independen.
-
-### 2. Auto-Resolusi Maksimum (1080p / Max Quality)
-- **Dynamic Desktop Simulation:** Penerapan header 'User Agent' tipe Chromium Desktop modern dalam mesin peramban web internal. Hal ini memicu penyedia streaming untuk secara otomatis menyajikan resolusi video tertinggi yang tersedia (1080p/720p/HD) tanpa mengalami kompresi seluler (throttle).
-- **Auto Server Switcher:** Logika pencarian cerdas yang memprioritaskan server dengan resolusi tertinggi (misal: "1080p", "720p", "HD", "Max") secara instan saat episode pertama kali dibuka.
-
-### 3. Modul Navigasi & Menu Episode Native
-- **Menu Episode Inline:** Menghadirkan menu navigasi daftar episode langsung di halaman streaming penayangan aktif. Pengguna dapat melompat dari satu episode ke episode lain tanpa perlu kembali ke halaman informasi utama.
-- **Interactive State Indicator:** Menandakan episode yang sedang diputar dengan warna aksen merah menyala bergaya premium.
-
-### 4. Perbaikan Bug Layar Penuh (Backlight & Device Rotation Fix)
-- **Immersive Mode Configuration:** Mengintegrasikan `configChanges` pada berkas konfigurasi sistem Android agar aktivitas tidak hancur atau keluar sendiri saat perangkat diputar secara fisik menjadi landscape untuk orientasi layar penuh.
-- **Backlight Glow Aura Effect:** Menambahkan visual estetik di balik komponen pemutar dengan pancaran cahaya lembut (ambient glow) agar aktivitas penayangan terasa bioskopik.
-
-### 5. Penyimpanan Lokal Mandiri (Room Database)
-- Penyimpanan riwayat tontonan, daftar favorit, penanda bookmark, dan status rilis secara berkala tersimpan privat pada basis data internal SQLite (Room DB) dalam format asinkron penuh menggunakan Kotlin Coroutines.
+Aplikasi streaming Anime & Donghua berbasis Kotlin dan Jetpack Compose dengan tema Material 3 **Editorial Midnight Cinema**, menggunakan **VideoLAN LibVLC** untuk pemutaran media direct dan **WebView Sandbox** untuk halaman iframe/embed provider.
 
 ---
 
-## 🛠️ Arsitektur Sistem & Struktur Kode
+## Arsitektur Utama
 
-Aplikasi ini dirancang dengan prinsip **Clean Architecture & MVVM (Model-View-ViewModel)** yang modular dan scalable, memisahkan logika pengambilan data scraper, resolver stream, penyimpanan lokal, serta antarmuka (UI).
+- **UI & Navigasi:** Jetpack Compose + Material 3 (`VlcVideoPlayer`, `VlcPlayerStage`, `HomeScreen` berbasis `LazyColumn`, `EpisodeScreen`, `DetailScreen`, `ScheduleScreen`, `CatalogScreen`, `SearchScreen`, `LibraryScreen`, `ProfileScreen`) dengan dukungan edge-to-edge `WindowInsets`.
+- **Direct Media Engine (LibVLC):**
+  - Dependency resmi `org.videolan.android:libvlc-all:3.6.3` (lisensi LGPL-2.1; ABI yang dibundel: `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`).
+  - `PlayerManager` mengelola satu instance `LibVLC` + `MediaPlayer` + `VLCVideoLayout` (mode `TextureView` untuk stabilitas overlay Compose & transisi fullscreen portrait/landscape).
+  - Event diagnostik aktual (`Opening`, `Buffering`, `Playing`, `Paused`, `Stopped`, `EndReached`, `Vout`, `ESAdded/Deleted/Selected`, `TimeChanged`, `LengthChanged`, `EncounteredError`) mendeteksi kasus *black screen* (`vout == 0` atau *audio-only*), memulihkan posisi tontonan antar episode/lifecycle, dan mendukung retry ke decoder software tanpa menumpuk instance player.
+- **Header Isolation & Local Stream Proxy:**
+  - `LocalStreamProxy` (HTTP loopback `127.0.0.1` dengan token sesi per-jalankan, validasi host anti-SSRF, forwarding `Range`, serta penulisan ulang playlist HLS `#EXTM3U` terbatas 2 MB) meneruskan `Referer`, `Origin`, `User-Agent`, dan `Cookie`/`Authorization` (khusus host origin yang diizinkan di `RequestPolicy`) ke LibVLC tanpa membocorkan kredensial ke CDN pihak ketiga.
+- **WebView Fallback (Embed Only):**
+  - `WebPlayerView` + `WebPlayerSandboxPolicy` hanya dipakai untuk URL iframe/embed non-direct atau fallback manual/error. Skema non-`http(s)` dan domain iklan/popup diblokir.
+- **Persistence & Caching:**
+  - `Room` (`AppDatabase` versi 2 dengan migrasi eksplisit `MIGRATION_1_2` dan indeks `timestamp`) + `SavedAnimeDao` untuk bookmark & riwayat tontonan.
+  - `LocalPreferencesRepository` untuk profil lokal, preferensi pemutaran, riwayat pencarian, dan resume progress episode.
+  - `TtlMemoryCache` dengan singleflight deduplication untuk scraper & jadwal rilis.
+
+---
+
+## Struktur Direktori
 
 ```text
 app/src/main/java/com/example/
+├── MainActivity.kt
 ├── data/
-│   ├── AppDatabase.kt          <- Basis data internal SQLite (Room DB).
-│   ├── SavedAnimeDao.kt        <- Data Access Object (DAO) untuk riwayat & bookmark.
-│   ├── SavedAnimeRepository.kt  <- Abstraksi data layer / Repository pattern terpadu.
-│   ├── SamehadakuScraper.kt    <- Scraper data provider anime.
-│   ├── AnichinScraper.kt       <- Scraper data provider donghua #1.
-│   ├── DonghubScraper.kt       <- Scraper data provider donghua #2.
+│   ├── AppDatabase.kt / SavedAnime.kt / HistoryAnime.kt / SavedAnimeDao.kt
+│   ├── BaseAnimestreamScraper.kt / SamehadakuScraper.kt / AnichinScraper.kt / DonghubScraper.kt / MalScraper.kt
+│   ├── cache/TtlMemoryCache.kt
 │   └── stream/
-│       ├── StreamResolver.kt    <- Extractor stream HLS (.m3u8), MP4, & resolver header.
-│       ├── HeadlessStreamExtractor.kt <- Dynamic headless sniffer via WebView background.
-│       └── ResolvedStream.kt   <- Value object stream beserta data header & media type.
-├── ui/
-│   ├── AnimeViewModel.kt       <- Logika bisnis, pemrosesan Flow, state management.
-│   ├── PlayerManager.kt        <- Singleton ExoPlayer controller (Media3 lifecycle).
-│   ├── ExoVideoPlayer.kt       <- Dual-engine player (Native ExoPlayer + Web Fallback).
-│   ├── Theme.kt                <- Tema visual "Red Glass" & Material 3.
-│   ├── screens/                <- Layar modular (HomeScreen, DetailScreen, EpisodeScreen, SearchScreen, CatalogScreen, SavedScreen).
-│   └── components/             <- Komponen UI terpisah (BottomNav, AnimeCard, ServerSelector, CustomOverlay).
-└── MainActivity.kt             <- Router navigasi utama & penanganan orientation.
+│       ├── StreamResolver.kt / StreamValidator.kt / HeadlessStreamExtractor.kt / ResolvedStream.kt
+│       ├── detector/ (ProtocolDetector, ContainerSniffer)
+│       ├── extractor/ (HosterExtractor, BloggerExtractor, PackedHosterExtractor, GenericHtmlMediaExtractor, Registry)
+│       ├── model/ (StreamCandidate, RequestPolicy, SubtitleTrack, StreamProtocol, ContainerFormat)
+│       └── ranking/CandidateRanker.kt
+├── playback/
+│   ├── PlaybackController.kt
+│   ├── PlayerTrackHelper.kt
+│   ├── PlayerDeviceControlHelper.kt
+│   ├── proxy/LocalStreamProxy.kt
+│   └── router/PlaybackRouter.kt
+└── ui/
+    ├── AnimeViewModel.kt
+    ├── PlayerManager.kt
+    ├── VlcVideoPlayer.kt
+    ├── PlaybackSession.kt / PlaybackErrorClassifier.kt
+    ├── player/ (WebPlayerView, controls/VlcPlayerStage, PlayerControlsOverlay, PlayerSettingsDialog, PlayerStatusOverlays, ...)
+    └── screens/ (HomeScreen, EpisodeScreen, ProfileScreen, ...)
 ```
 
 ---
 
-## 🎬 Dual-Engine Video Player & Smart Auto-Fallback
+## Pengujian & Build
 
-Sistem pemutar video menggunakan pendekatan **Smart Dual-Engine**:
-1. **Primary (Native ExoPlayer / Media3)**: Dipakai untuk pemutaran stream direct HLS (`.m3u8`) / MP4 berkinerja tinggi dengan akselerasi perangkat keras (GPU).
-2. **Fallback (Web Engine / HLS.js v1.5.17)**: Berjalan otomatis jika ExoPlayer mengalami gangguan proteksi server (HTTP 403/401/429), `MALFORMED_MANIFEST`, atau respons challenge anti-bot.
-3. **Header Handoff & Referer Retention**: `StreamResolver` meneruskan header lengkap (`Referer`, `Origin`, `User-Agent`) secara presisi baik ke ExoPlayer `HttpDataSource` maupun ke `WebPlayerView` (`xhrSetup` + `loadDataWithBaseURL`).
-4. **Anti-Loop Session Guard**: Pemicu *fallback* diatur maksimal 1 kali per URL session streaming untuk mencegah *infinite loop*.
+Semua pengujian CI berjalan offline tanpa emulator atau kredensial eksternal:
+
+```bash
+# Jalankan unit test & Robolectric test offline
+./gradlew :app:testDebugUnitTest
+
+# Jalankan Android Lint
+./gradlew :app:lintDebug
+
+# Build Debug APK
+./gradlew assembleDebug
+```
+
+> Pengujian scraper live (`ScraperLiveIntegrationTest`) ditandai `@Ignore` agar CI tidak gagal akibat blokir jaringan atau Cloudflare pada domain eksternal.
 
 ---
 
-## 🛡️ Rencana Pengembangan & Persiapan Migrasi (Future Roadmap)
+## Batasan yang Diketahui
 
-- **Persiapan API Backend:** Seluruh fungsi Repository dan Service sudah ditulis dengan standar fungsi gantung (`suspend`) asinkron. Transisi penyimpanan lokal menuju API Fetch (Express.js / NestJS dengan database PostgreSQL/MongoDB) dapat dilakukan dengan mengganti lapisan Repository tanpa merusak visual atau logika ViewModel sedikit pun.
-- **HLS (m3u8) & Signed URL:** Mendukung streaming HLS berenkripsi tinggi untuk melindungi data video penayangan.
-- **Keamanan Token:** Pengalihan data sesi menggunakan HttpOnly Cookies setelah peluncuran layanan administrasi pengguna jarak jauh dilakukan.
-
+- **Seleksi Resolusi HLS Adaptive pada LibVLC:** Berbeda dengan ExoPlayer `TrackSelectionParameters`, `LibVLC` 3.6.3 `MediaPlayer` Android tidak mengekspos selector resolusi varian HLS secara terpisah di UI player; pilihan kualitas tetap mengikuti negosiasi adaptif LibVLC dan pemilihan server mirror episode.
+- **Ukuran APK:** `libvlc-all` menyertakan native `.so` untuk 4 ABI (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`), sehingga ukuran APK universal lebih besar dibanding APK berbasis Media3; gunakan ABI split atau Android App Bundle (`.aab`) untuk rilis Play Store.

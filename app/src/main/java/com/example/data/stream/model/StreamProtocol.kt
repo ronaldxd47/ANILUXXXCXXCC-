@@ -4,7 +4,7 @@ package com.example.data.stream.model
  * Protokol streaming media yang didukung oleh sistem Stream Intelligence.
  */
 enum class StreamProtocol {
-    PROGRESSIVE,       // Progressive download (MP4, MKV, WebM, TS, etc.)
+    PROGRESSIVE,       // Progressive download (MP4, MKV, WebM, TS, FLV)
     HLS,               // HTTP Live Streaming (.m3u8, application/vnd.apple.mpegurl)
     DASH,              // Dynamic Adaptive Streaming over HTTP (.mpd)
     SMOOTH_STREAMING,  // Microsoft Smooth Streaming (.ism, .isml)
@@ -16,11 +16,10 @@ enum class StreamProtocol {
         get() = this == HLS || this == DASH || this == SMOOTH_STREAMING
 
     /**
-     * Hanya HLS, DASH, dan Progressive yang modul Media3-nya terpasang di aplikasi.
-     * RTSP dan SmoothStreaming belum menyertakan dependensi module Media3 terkait.
+     * Protokol yang didukung secara native oleh mesin VideoLAN LibVLC 3.6.3.
      */
-    val isNativeExoCompatible: Boolean
-        get() = this == PROGRESSIVE || this == HLS || this == DASH
+    val isNativeVlcCompatible: Boolean
+        get() = this == PROGRESSIVE || this == HLS || this == DASH || this == RTSP
 }
 
 /**

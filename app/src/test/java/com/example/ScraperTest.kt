@@ -1,13 +1,13 @@
 package com.example
 
-import com.example.data.AnichinScraper
 import com.example.data.BaseAnimestreamScraper
 import com.example.data.DonghubScraper
-import com.example.data.MultiSourceAnimeRepository
+import com.example.data.MalScraper
 import com.example.data.SamehadakuScraper
-import com.example.data.ScheduleRepository
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +20,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.Base64
 
+/**
+ * Pengujian scraper deterministik berbasis HTML/JSON fixture (100% offline).
+ * Untuk uji jaringan live ke domain produksi, lihat [ScraperLiveIntegrationTest].
+ */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [32])
 class ScraperTest {
@@ -112,51 +116,11 @@ class ScraperTest {
     }
 
     @Test
-    fun `test live scraping pipeline end-to-end audit`() = runBlocking {
-        val sb = StringBuilder()
-        val repo = MultiSourceAnimeRepository()
-        val scheduleRepo = ScheduleRepository()
-
-        val samehadakuUpdates = SamehadakuScraper.fetchLatestUpdates(1)
-        val donghubUpdates = DonghubScraper.fetchLatestUpdates(1)
-        val anichinUpdates = AnichinScraper.fetchLatestUpdates(1)
-        val combinedUpdates = repo.getLatestUpdates(12000L)
-        val donghubSchedule = DonghubScraper.fetchSchedule()
-        val combinedSchedule = scheduleRepo.getReleaseSchedule()
-
-        sb.append("Samehadaku updates: ${samehadakuUpdates.size} (base=${SamehadakuScraper.BASE_URL})\n")
-        samehadakuUpdates.take(3).forEach { sb.append("  - ${it.title} -> ${it.link}\n") }
-        sb.append("Donghub/Donghive updates: ${donghubUpdates.size} (base=${DonghubScraper.BASE_URL})\n")
-        donghubUpdates.take(3).forEach { sb.append("  - ${it.title} -> ${it.link}\n") }
-        sb.append("Anichin updates: ${anichinUpdates.size} (base=${AnichinScraper.BASE_URL})\n")
-        anichinUpdates.take(3).forEach { sb.append("  - ${it.title} -> ${it.link}\n") }
-        sb.append("Combined deduplicated updates: ${combinedUpdates.size}\n")
-        sb.append("Donghub schedule days: ${donghubSchedule.size} -> ${donghubSchedule.map { "${it.day}(${it.animeList.size})" }}\n")
-        sb.append("Combined schedule days: ${combinedSchedule.size} -> ${combinedSchedule.map { "${it.day}(${it.animeList.size})" }}\n")
-
-        if (samehadakuUpdates.isNotEmpty()) {
-            val sEp = repo.getEpisodeDetail(samehadakuUpdates.first().link)
-            sb.append("Samehadaku sample episode embeds: ${sEp?.streamEmbeds?.size} -> ${sEp?.streamEmbeds?.firstOrNull()}\n")
-        }
-        if (donghubUpdates.isNotEmpty()) {
-            val dEp = repo.getEpisodeDetail(donghubUpdates.first().link)
-            sb.append("Donghive sample episode embeds: ${dEp?.streamEmbeds?.size} -> ${dEp?.streamEmbeds?.firstOrNull()}\n")
-        }
-
-        println(sb.toString())
-
-        assertTrue("Expected Samehadaku updates > 0", samehadakuUpdates.isNotEmpty())
-        assertTrue("Expected Donghub/Donghive updates > 0", donghubUpdates.isNotEmpty())
-        assertTrue("Expected Combined updates > 0", combinedUpdates.isNotEmpty())
-        assertTrue("Expected Combined schedule > 0", combinedSchedule.isNotEmpty())
-    }
-
-    @Test
     fun `test cancellation exception propagates cleanly instead of being swallowed`() = runBlocking {
         var caughtCancellation = false
         try {
-            kotlinx.coroutines.withTimeout(1L) {
-                kotlinx.coroutines.delay(500L)
+            withTimeout(1L) {
+                delay(500L)
             }
         } catch (_: kotlinx.coroutines.CancellationException) {
             caughtCancellation = true
@@ -164,7 +128,7 @@ class ScraperTest {
         assertTrue("Expected TimeoutCancellationException / CancellationException to propagate", caughtCancellation)
 
         val job = this.launch {
-            com.example.data.AnichinScraper.fetchSchedule()
+            delay(5_000L)
         }
         job.cancel()
         job.join()
@@ -182,7 +146,7 @@ class ScraperTest {
               </div>
             </div>
         """.trimIndent()
-        val htmlDays = com.example.data.MalScraper.parseScheduleHtml(html)
+        val htmlDays = MalScraper.parseScheduleHtml(html)
         assertEquals(1, htmlDays.size)
         assertEquals("Minggu", htmlDays[0].day)
         assertEquals("One Piece", htmlDays[0].animeList[0].title)
@@ -200,11 +164,10 @@ class ScraperTest {
               ]
             }
         """.trimIndent()
-        val jsonDays = com.example.data.MalScraper.parseJikanScheduleJson(jikanJson)
+        val jsonDays = MalScraper.parseJikanScheduleJson(jikanJson)
         assertEquals(1, jsonDays.size)
         assertEquals("Sabtu", jsonDays[0].day)
         assertEquals("Solo Leveling", jsonDays[0].animeList[0].title)
         assertEquals("24:00 JST", jsonDays[0].animeList[0].episode)
     }
 }
-

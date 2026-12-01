@@ -123,7 +123,7 @@ object HeadlessStreamExtractor {
                                 allowFileAccess = false
                                 allowContentAccess = false
                                 blockNetworkImage = true
-                                mediaPlaybackRequiresUserGesture = true
+                                mediaPlaybackRequiresUserGesture = false
                                 userAgentString =
                                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                             }
@@ -225,6 +225,10 @@ object HeadlessStreamExtractor {
                                             put("Accept", "*/*")
                                         }
 
+                                        val allowedHosts = buildSet {
+                                            RequestPolicy.extractHost(pageUrl)?.let { add(it) }
+                                            RequestPolicy.extractHost(reqUrl)?.let { add(it) }
+                                        }
                                         val candidate = StreamCandidate(
                                             url = reqUrl,
                                             protocol = protocol,
@@ -235,7 +239,8 @@ object HeadlessStreamExtractor {
                                                 referer = resolvedHeaders["Referer"],
                                                 origin = resolvedHeaders["Origin"],
                                                 cookie = effectiveCookies.takeIf { it.isNotBlank() },
-                                                userAgent = resolvedHeaders["User-Agent"]
+                                                userAgent = resolvedHeaders["User-Agent"],
+                                                allowedCredentialHosts = allowedHosts
                                             ),
                                             isDirectVideo = true,
                                             originalPageUrl = pageUrl
@@ -296,7 +301,10 @@ object HeadlessStreamExtractor {
             lower.contains(".mp4") ||
             lower.contains(".webm") ||
             lower.contains(".mkv") ||
-            lower.contains("videoplayback")
+            lower.contains("videoplayback") ||
+            lower.contains("mime=video/") ||
+            (lower.contains("okcdn.ru") && lower.contains("type=")) ||
+            (lower.contains("mycdn.me") && lower.contains("type="))
     }
 
     private fun getOrigin(url: String): String {

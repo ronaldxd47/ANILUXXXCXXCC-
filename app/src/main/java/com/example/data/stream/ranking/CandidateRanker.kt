@@ -17,7 +17,7 @@ data class RankedCandidate(
 
 /**
  * Engine penilai dan perangking candidate stream berbasis bukti validasi, kompatibilitas protokol/container,
- * resolusi/codec, dan preferensi pemutaran.
+ * resolusi/codec, dan preferensi pemutaran pada LibVLC / WebView.
  */
 object CandidateRanker {
 
@@ -34,7 +34,12 @@ object CandidateRanker {
 
         // 1. Hard Penalties
         if (candidate.isDeadLink || candidate.validationStatus == ValidationStatus.REJECTED) {
-            return RankedCandidate(candidate.copy(score = -100), -100, emptyList(), listOf("Kandidat ditolak / dead link (${candidate.lastStatusCode})"))
+            return RankedCandidate(
+                candidate.copy(score = -100),
+                -100,
+                emptyList(),
+                listOf("Kandidat ditolak / dead link (${candidate.lastStatusCode})")
+            )
         }
 
         if (lowerUrl.contains("googleads") ||
@@ -64,33 +69,37 @@ object CandidateRanker {
 
         var score = 0
 
-        // 2. Protocol & Device Module Compatibility
+        // 2. Protocol & LibVLC Compatibility
         when (candidate.protocol) {
             StreamProtocol.HLS -> {
                 score += 40
-                reasons.add("Protokol adaptif HLS didukung Media3")
+                reasons.add("Protokol adaptif HLS didukung LibVLC")
             }
             StreamProtocol.DASH -> {
                 score += 36
-                reasons.add("Protokol adaptif DASH didukung Media3")
+                reasons.add("Protokol adaptif DASH didukung LibVLC")
             }
             StreamProtocol.PROGRESSIVE -> {
                 val containerPoints = when (candidate.container) {
                     ContainerFormat.MP4, ContainerFormat.FMP4 -> 32
-                    ContainerFormat.WEBM, ContainerFormat.MATROSKA -> 28
-                    ContainerFormat.MPEG_TS -> 24
+                    ContainerFormat.WEBM, ContainerFormat.MATROSKA -> 30
+                    ContainerFormat.MPEG_TS, ContainerFormat.FLV -> 26
                     else -> 18
                 }
                 score += containerPoints
-                reasons.add("Progressive stream (${candidate.container.name})")
+                reasons.add("Progressive stream (${candidate.container.name}) didukung LibVLC")
+            }
+            StreamProtocol.RTSP -> {
+                score += 22
+                reasons.add("Protokol RTSP didukung native oleh LibVLC")
             }
             StreamProtocol.WEB_EMBED -> {
                 score += 12
                 reasons.add("WebView fallback embed")
             }
-            StreamProtocol.SMOOTH_STREAMING, StreamProtocol.RTSP -> {
+            StreamProtocol.SMOOTH_STREAMING -> {
                 score += 8
-                penalties.add("Protokol ${candidate.protocol.name} tidak memiliki modul native Media3")
+                penalties.add("SmoothStreaming lebih aman diarahkan ke WebView atau mirror lain")
             }
             StreamProtocol.UNKNOWN -> {
                 score += 4
@@ -171,7 +180,7 @@ object CandidateRanker {
 
         candidate.videoCodec?.let { codec ->
             val lowerCodec = codec.codecName.lowercase()
-            if (lowerCodec.contains("avc") || lowerCodec.contains("h264") || lowerCodec.contains("hevc") || lowerCodec.contains("vp9")) {
+            if (lowerCodec.contains("avc") || lowerCodec.contains("h264") || lowerCodec.contains("hevc") || lowerCodec.contains("vp9") || lowerCodec.contains("av1")) {
                 score += 5
                 reasons.add("Codec terdeteksi (${codec.codecName})")
             }

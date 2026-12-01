@@ -28,14 +28,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.JadeVerified
-import com.example.ui.theme.SkyAccent
 import com.example.ui.theme.TextPrimary
 import com.example.utils.FormatUtils
 
 /**
- * Top bar overlay player: judul episode, badge resolusi aktual, status baterai & jam (fullscreen),
- * estimasi bandwidth, tombol Web fallback, Pengaturan, dan Kunci Layar.
+ * Top bar overlay player: judul episode, badge resolusi & codec aktual dari LibVLC,
+ * indikator decoder software (bila aktif), status baterai & jam (fullscreen), tombol Web fallback,
+ * Pengaturan, dan Kunci Layar.
  */
 @Composable
 internal fun PlayerTopBar(
@@ -43,8 +44,8 @@ internal fun PlayerTopBar(
     isFullscreen: Boolean,
     batteryLevel: Int,
     currentTimeString: String,
-    bandwidthSpeedText: String,
-    actualResolution: String,
+    resolutionCodecBadge: String,
+    usingSoftwareDecoder: Boolean,
     onBack: () -> Unit,
     onSwitchToWeb: () -> Unit,
     onSettingsClick: () -> Unit,
@@ -60,7 +61,7 @@ internal fun PlayerTopBar(
             )
             .padding(
                 horizontal = if (isFullscreen) 12.dp else 4.dp,
-                vertical = if (isFullscreen) 6.dp else 2.dp
+                vertical = if (isFullscreen) 6.dp else 0.dp
             ),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -103,7 +104,7 @@ internal fun PlayerTopBar(
             modifier = Modifier.weight(1f)
         )
 
-        if (actualResolution.isNotBlank()) {
+        if (resolutionCodecBadge.isNotBlank()) {
             Spacer(modifier = Modifier.width(6.dp))
             Box(
                 modifier = Modifier
@@ -111,10 +112,30 @@ internal fun PlayerTopBar(
                     .background(JadeVerified.copy(alpha = 0.16f))
                     .border(0.5.dp, JadeVerified.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
                     .padding(horizontal = 7.dp, vertical = 3.dp)
+                    .testTag("player_resolution_badge")
             ) {
                 Text(
-                    text = actualResolution,
+                    text = resolutionCodecBadge,
                     color = JadeVerified,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        if (usingSoftwareDecoder) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(AmberGold.copy(alpha = 0.18f))
+                    .border(0.5.dp, AmberGold.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                    .testTag("player_sw_decoder_badge")
+            ) {
+                Text(
+                    text = "SW",
+                    color = AmberGold,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold
                 )
@@ -153,23 +174,6 @@ internal fun PlayerTopBar(
                         style = MaterialTheme.typography.labelSmall
                     )
                 }
-            }
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color.White.copy(alpha = 0.12f))
-                    .border(0.5.dp, SkyAccent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = bandwidthSpeedText.ifEmpty { "Auto" },
-                    color = SkyAccent,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold
-                )
             }
 
             Spacer(modifier = Modifier.width(4.dp))

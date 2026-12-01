@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [SavedAnime::class, HistoryAnime::class], version = 1, exportSchema = true)
+@Database(entities = [SavedAnime::class, HistoryAnime::class], version = 2, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun savedAnimeDao(): SavedAnimeDao
 
@@ -16,11 +16,13 @@ abstract class AppDatabase : RoomDatabase() {
         private var INSTANCE: AppDatabase? = null
 
         /**
-         * Template migrasi eksplisit tanpa destructive fallback saat skema ditingkatkan ke versi 2.
+         * Migrasi non-destruktif dari skema versi 1 ke versi 2:
+         * menambahkan indeks `timestamp` untuk mempercepat kueri pengurutan favorit & riwayat.
          */
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // Siap diisi DDL ALTER TABLE / CREATE INDEX saat versi skema naik
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_saved_animes_timestamp` ON `saved_animes` (`timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_history_animes_timestamp` ON `history_animes` (`timestamp`)")
             }
         }
 

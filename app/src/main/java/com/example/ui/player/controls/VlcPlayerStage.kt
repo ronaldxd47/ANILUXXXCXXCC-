@@ -2,9 +2,7 @@ package com.example.ui.player.controls
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
-import android.view.LayoutInflater
 import android.view.ViewGroup
-import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,6 +12,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -31,21 +30,19 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.CaptionStyleCompat
-import androidx.media3.ui.PlayerView
-import com.example.R
 import com.example.playback.EpisodeChapterMarker
 import com.example.playback.PlaybackUiState
+import com.example.playback.PlayerAspectRatio
 import com.example.ui.PlaybackEngine
 import com.example.ui.player.WebPlayerView
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
+import org.videolan.libvlc.util.VLCVideoLayout
 
 /**
- * Kontainer Dialog fullscreen dengan pengaturan orientasi landscape & system bars immersif.
+ * Kontainer Dialog fullscreen dengan pengaturan orientasi landscape & system bars immersif,
+ * memulihkan orientasi sebelumnya secara aman saat keluar dari fullscreen.
  */
 @Composable
 fun FullscreenPlayerDialog(
@@ -60,7 +57,9 @@ fun FullscreenPlayerDialog(
             decorFitsSystemWindows = false
         )
     ) {
-        DisposableEffect(Unit) {
+        DisposableEffect(activity) {
+            val previousOrientation = activity?.requestedOrientation
+                ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             activity?.window?.let { win ->
                 val controllerInsets = WindowCompat.getInsetsController(win, win.decorView)
@@ -69,7 +68,7 @@ fun FullscreenPlayerDialog(
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
             onDispose {
-                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                activity?.requestedOrientation = previousOrientation
                 activity?.window?.let { win ->
                     val controllerInsets = WindowCompat.getInsetsController(win, win.decorView)
                     controllerInsets.show(WindowInsetsCompat.Type.systemBars())
@@ -81,31 +80,33 @@ fun FullscreenPlayerDialog(
 }
 
 /**
- * Surface stage pemutar video yang menyatukan rendering TextureView Media3 ExoPlayer,
- * WebView Sandbox fallback, gesture handler, indikator HUD, serta kontrol overlay.
+ * Surface stage pemutar video yang menyatukan rendering [VLCVideoLayout] LibVLC (TextureView mode),
+ * WebView Sandbox untuk URL embed/iframe, indikator diagnostik black-screen / buffering,
+ * gesture handler, indikator HUD, serta kontrol overlay.
  */
-@OptIn(UnstableApi::class)
 @Composable
-fun ExoPlayerStage(
+fun VlcPlayerStage(
     title: String,
     activeStreamUrl: String,
     currentServerName: String,
     controllerState: PlaybackUiState,
-    exoPlayer: ExoPlayer?,
     isPlaying: Boolean,
     isBuffering: Boolean,
+    bufferingPercent: Int,
+    isAudioOnly: Boolean,
+    noVideoOutputDetected: Boolean,
+    usingSoftwareDecoder: Boolean,
     currentPosition: Long,
     bufferedPosition: Long,
     duration: Long,
     playbackSpeed: Float,
     isSpeedBoosted: Boolean,
-    bandwidthSpeedText: String,
-    actualResolution: String,
+    resolutionCodecBadge: String,
     hasSubtitles: Boolean,
     subtitlesEnabled: Boolean,
-    resizeMode: Int,
+    audioTrackCount: Int,
+    aspectRatio: PlayerAspectRatio,
     aspectToastLabel: String?,
-    captionStyle: CaptionStyleCompat,
     showControls: Boolean,
     isLocked: Boolean,
     isFullscreen: Boolean,
@@ -125,6 +126,8 @@ fun ExoPlayerStage(
     doubleTapSeekAmount: Int,
     adjustmentType: PlayerAdjustmentType?,
     adjustmentPercent: Int,
+    onAttachVideoLayout: (VLCVideoLayout) -> Unit,
+    onDetachVideoLayout: (VLCVideoLayout) -> Unit,
     onTapSurface: () -> Unit,
     onDoubleTapSeek: (Boolean) -> Unit,
     onBrightnessGesture: (Float) -> Unit,
@@ -146,8 +149,9 @@ fun ExoPlayerStage(
     onSettingsClick: () -> Unit,
     onServerSelectorClick: () -> Unit,
     onSwitchToWeb: () -> Unit,
-    onSwitchToExo: () -> Unit,
+    onSwitchToNative: () -> Unit,
     onRetry: () -> Unit,
+    onRetrySoftwareDecoder: () -> Unit,
     onToggleAspectRatio: () -> Unit,
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit,
@@ -163,6 +167,7 @@ fun ExoPlayerStage(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
+            .clipToBounds()
     ) {
         if (isWebMode && !controllerState.isResolving) {
             val stream = controllerState.resolvedStream
@@ -181,7 +186,7 @@ fun ExoPlayerStage(
                     ?: stream?.headers?.get("Referer")
                     ?: activeStreamUrl,
                 onBack = onBack,
-                onSwitchToExo = onSwitchToExo,
+                onSwitchToNative = onSwitchToNative,
                 onOpenServerSelector = onServerSelectorClick,
                 onToggleFullscreen = onToggleFullscreen,
                 isFullscreen = isFullscreen
@@ -189,47 +194,30 @@ fun ExoPlayerStage(
         } else {
             AndroidView(
                 factory = { ctx ->
-                    val inflated = LayoutInflater.from(ctx)
-                        .inflate(R.layout.view_exo_texture_player, null, false) as PlayerView
-                    inflated.apply {
-                        useController = false
-                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                        artworkDisplayMode = PlayerView.ARTWORK_DISPLAY_MODE_OFF
-                        keepScreenOn = isPlaying || isBuffering
-                        this.resizeMode = resizeMode
-                        this.player = exoPlayer
-                        subtitleView?.apply {
-                            setApplyEmbeddedStyles(false)
-                            setStyle(captionStyle)
-                        }
+                    VLCVideoLayout(ctx).apply {
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
+                        keepScreenOn = isPlaying || isBuffering
+                        onAttachVideoLayout(this)
                     }
                 },
-                update = { view ->
-                    view.resizeMode = resizeMode
-                    view.keepScreenOn = isPlaying || isBuffering
-                    view.subtitleView?.apply {
-                        setApplyEmbeddedStyles(false)
-                        setStyle(captionStyle)
-                    }
-                    if (view.player !== exoPlayer) {
-                        view.player = exoPlayer
-                    }
+                update = { layout ->
+                    layout.keepScreenOn = isPlaying || isBuffering
+                    onAttachVideoLayout(layout)
                 },
-                onReset = { view ->
-                    view.keepScreenOn = false
-                    view.player = null
+                onReset = { layout ->
+                    layout.keepScreenOn = false
+                    onDetachVideoLayout(layout)
                 },
-                onRelease = { view ->
-                    view.keepScreenOn = false
-                    view.player = null
+                onRelease = { layout ->
+                    layout.keepScreenOn = false
+                    onDetachVideoLayout(layout)
                 },
                 modifier = Modifier
                     .fillMaxSize()
-                    .testTag("exo_player_surface")
+                    .testTag("vlc_player_surface")
                     .playerGestureHandler(
                         enabled = !isLocked,
                         onTap = onTapSurface,
@@ -249,13 +237,27 @@ fun ExoPlayerStage(
             }
 
             if (isBuffering && !controllerState.isResolving && !controllerState.hasPlaybackError) {
-                BufferingOverlay()
+                BufferingOverlay(bufferingPercent = bufferingPercent)
+            }
+
+            if ((isAudioOnly || noVideoOutputDetected) &&
+                !controllerState.isResolving &&
+                !controllerState.hasPlaybackError
+            ) {
+                VideoOutputWarningBanner(
+                    isAudioOnly = isAudioOnly,
+                    canTrySoftwareDecoder = !usingSoftwareDecoder,
+                    onRetrySoftwareDecoder = onRetrySoftwareDecoder,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
             }
 
             if (controllerState.hasPlaybackError) {
                 PlaybackErrorOverlay(
                     errorMessage = controllerState.playbackErrorMessage,
+                    canTrySoftwareDecoder = !usingSoftwareDecoder,
                     onRetry = onRetry,
+                    onRetrySoftwareDecoder = onRetrySoftwareDecoder,
                     onSwitchToWeb = onSwitchToWeb,
                     onOpenServerSelector = onServerSelectorClick
                 )
@@ -310,24 +312,31 @@ fun ExoPlayerStage(
                 }
             }
 
+            val shouldShowControls = showControls &&
+                !controllerState.isResolving &&
+                !controllerState.hasPlaybackError &&
+                !showNextCountdown
+
             AnimatedVisibility(
-                visible = showControls,
+                visible = shouldShowControls,
                 enter = fadeIn(),
                 exit = fadeOut()
             ) {
                 PlayerControlsOverlay(
                     title = title,
                     isPlaying = isPlaying,
+                    isBuffering = isBuffering,
                     currentPosition = currentPosition,
                     bufferedPosition = bufferedPosition,
                     duration = duration,
                     playbackSpeed = playbackSpeed,
-                    bandwidthSpeedText = bandwidthSpeedText,
-                    actualResolution = actualResolution,
+                    resolutionCodecBadge = resolutionCodecBadge,
+                    usingSoftwareDecoder = usingSoftwareDecoder,
                     hasSubtitles = hasSubtitles,
                     subtitlesEnabled = subtitlesEnabled,
+                    audioTrackCount = audioTrackCount,
                     currentServerName = currentServerName,
-                    resizeMode = resizeMode,
+                    aspectRatio = aspectRatio,
                     isLocked = isLocked,
                     isFullscreen = isFullscreen,
                     batteryLevel = batteryLevel,

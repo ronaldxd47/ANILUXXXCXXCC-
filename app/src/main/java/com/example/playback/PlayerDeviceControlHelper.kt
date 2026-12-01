@@ -4,14 +4,11 @@ import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
 import android.provider.Settings
-import androidx.annotation.OptIn
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
 import kotlin.math.roundToInt
 
 /**
  * Helper terpusat untuk kontrol perangkat saat memutar video (kecerahan layar,
- * volume media dengan akumulator halus, dan siklus rasio layar ExoPlayer).
+ * volume media dengan akumulator halus, dan siklus rasio layar LibVLC).
  */
 object PlayerDeviceControlHelper {
 
@@ -62,17 +59,7 @@ object PlayerDeviceControlHelper {
         return next to (next * 100f).roundToInt().coerceIn(0, 100)
     }
 
-    @OptIn(UnstableApi::class)
-    fun nextResizeMode(currentMode: Int): Int = when (currentMode) {
-        AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-    }
+    fun nextAspectRatio(current: PlayerAspectRatio): PlayerAspectRatio = current.next()
 
-    @OptIn(UnstableApi::class)
-    fun resizeModeLabel(mode: Int): String = when (mode) {
-        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom (Potong)"
-        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Penuh (Rentang)"
-        else -> "Pas (Asli)"
-    }
+    fun aspectRatioLabel(ratio: PlayerAspectRatio): String = ratio.label
 }

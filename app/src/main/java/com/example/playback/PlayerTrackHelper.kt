@@ -1,48 +1,88 @@
 package com.example.playback
 
-import android.graphics.Color as AndroidColor
-import android.graphics.Typeface
 import android.net.Uri
-import androidx.annotation.OptIn
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.TrackSelectionParameters
-import androidx.media3.common.Tracks
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.CaptionStyleCompat
+import com.example.data.BaseAnimestreamScraper
 import com.example.data.stream.ResolvedStream
-import com.example.data.stream.StreamMediaType
-import com.example.data.stream.detector.ProtocolDetector
-import com.example.data.stream.model.ContainerFormat
-import com.example.data.stream.model.StreamProtocol
+import com.example.data.stream.model.SubtitleTrack
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.interfaces.IMedia
 import java.util.Locale
 
 /**
- * Representasi track subtitle/caption aktif yang diekspos ke UI player.
+ * Rasio layar yang benar-benar didukung oleh LibVLC [MediaPlayer.ScaleType].
+ */
+enum class PlayerAspectRatio(
+    val label: String,
+    val scaleType: MediaPlayer.ScaleType
+) {
+    BEST_FIT("Pas (Asli)", MediaPlayer.ScaleType.SURFACE_BEST_FIT),
+    FIT_SCREEN("Sesuaikan Layar", MediaPlayer.ScaleType.SURFACE_FIT_SCREEN),
+    FILL("Penuh (Potong)", MediaPlayer.ScaleType.SURFACE_FILL),
+    RATIO_16_9("16:9", MediaPlayer.ScaleType.SURFACE_16_9),
+    RATIO_4_3("4:3", MediaPlayer.ScaleType.SURFACE_4_3);
+
+    fun next(): PlayerAspectRatio {
+        val items = entries
+        return items[(ordinal + 1) % items.size]
+    }
+}
+
+/**
+ * State siklus hidup pemutar LibVLC berbasis event aktual.
+ */
+enum class PlaybackEngineState {
+    IDLE,
+    OPENING,
+    BUFFERING,
+    PLAYING,
+    PAUSED,
+    STOPPED,
+    ENDED,
+    ERROR
+}
+
+/**
+ * Representasi track subtitle/caption aktif dari LibVLC maupun track eksternal.
  */
 data class PlayerSubtitleTrack(
-    val id: String,
+    val id: Int,
     val label: String,
-    val language: String?,
-    val groupIndex: Int,
-    val trackIndex: Int,
-    val isSelected: Boolean
+    val language: String? = null,
+    val isSelected: Boolean = false
 )
 
 /**
- * Helper terpusat untuk resolusi MIME MediaItem, ekstraksi track kualitas/subtitle Media3,
- * pembentukan [TrackSelectionParameters], dan styling subtitle [CaptionStyleCompat].
+ * Representasi track audio aktif dari LibVLC.
  */
-@OptIn(UnstableApi::class)
+data class PlayerAudioTrack(
+    val id: Int,
+    val label: String,
+    val language: String? = null,
+    val isSelected: Boolean = false
+)
+
+/**
+ * Metadata diagnostik track video/audio aktual yang dilaporkan oleh LibVLC.
+ */
+data class VlcTrackMetadata(
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val videoCodec: String = "",
+    val audioCodec: String = "",
+    val fps: Float = 0f,
+    val resolutionLabel: String = ""
+)
+
+/**
+ * Helper terpusat untuk opsi inisialisasi LibVLC, konfigurasi media & subtitle,
+ * ekstraksi track audio/subtitle/video aktual dari [MediaPlayer], dan sanitasi header/URL.
+ */
 object PlayerTrackHelper {
 
-    fun redactUrl(url: String): String {
-        return url.replace(
-            Regex("([?&](?:token|sig|signature|expires|auth|key|tkn)=)[^&]+", RegexOption.IGNORE_CASE)
-        ) { "${it.groupValues[1]}REDACTED" }
-    }
+    private const val DEFAULT_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+    fun redactUrl(url: String): String = BaseAnimestreamScraper.redactForLog(url)
 
     fun normalizeQualityLabel(raw: String): String = when {
         raw.contains("2160") -> "2160p"
@@ -54,163 +94,93 @@ object PlayerTrackHelper {
         else -> "Auto"
     }
 
-    fun extractAvailableQualities(tracks: Tracks): List<String> {
-        val detectedHeights = mutableSetOf<Int>()
-        for (group in tracks.groups) {
-            if (group.type == C.TRACK_TYPE_VIDEO) {
-                for (i in 0 until group.length) {
-                    val h = group.getTrackFormat(i).height
-                    if (h > 0) detectedHeights.add(h)
-                }
-            }
-        }
-        if (detectedHeights.isEmpty()) return listOf("Auto")
-        val mapped = detectedHeights
-            .sortedDescending()
-            .map { h ->
-                when {
-                    h >= 2000 -> "2160p"
-                    h >= 1400 -> "1440p"
-                    h >= 1000 -> "1080p"
-                    h >= 700 -> "720p"
-                    h >= 460 -> "480p"
-                    else -> "360p"
-                }
-            }
-            .distinct()
-        return listOf("Auto") + mapped
+    fun formatResolutionLabel(height: Int): String = when {
+        height <= 0 -> ""
+        height >= 2000 -> "2160p"
+        height >= 1400 -> "1440p"
+        height >= 1000 -> "1080p"
+        height >= 700 -> "720p"
+        height >= 460 -> "480p"
+        height >= 340 -> "360p"
+        else -> "${height}p"
     }
 
-    fun extractSubtitleTracks(tracks: Tracks): List<PlayerSubtitleTrack> {
-        val result = mutableListOf<PlayerSubtitleTrack>()
-        var subCounter = 1
-        tracks.groups.forEachIndexed { groupIdx, group ->
-            if (group.type == C.TRACK_TYPE_TEXT) {
-                for (trackIdx in 0 until group.length) {
-                    val format = group.getTrackFormat(trackIdx)
-                    val lang = format.language?.takeIf { it.isNotBlank() && it != C.LANGUAGE_UNDETERMINED }
-                    val rawLabel = format.label?.takeIf { it.isNotBlank() }
-                        ?: lang?.let { Locale.forLanguageTag(it).getDisplayLanguage(Locale("id", "ID")).takeIf { d -> d.isNotBlank() } ?: it.uppercase() }
-                        ?: "Subtitle ${subCounter++}"
-                    result.add(
-                        PlayerSubtitleTrack(
-                            id = "${groupIdx}_$trackIdx",
-                            label = rawLabel,
-                            language = lang,
-                            groupIndex = groupIdx,
-                            trackIndex = trackIdx,
-                            isSelected = group.isTrackSelected(trackIdx)
-                        )
-                    )
-                }
-            }
+    /**
+     * Membangun daftar argumen global untuk instance [org.videolan.libvlc.LibVLC].
+     */
+    fun buildLibVlcOptions(
+        subtitleStyle: String = "Kuning Sinematik",
+        networkCachingMs: Int = 1800,
+        userAgent: String = DEFAULT_USER_AGENT
+    ): ArrayList<String> {
+        val (fgColorHex, bgOpacity) = when {
+            subtitleStyle.contains("Putih", ignoreCase = true) -> "16777215" to "160"
+            subtitleStyle.contains("Tanpa Latar", ignoreCase = true) ||
+                subtitleStyle.contains("Minimal", ignoreCase = true) ||
+                subtitleStyle.contains("Kontras", ignoreCase = true) -> "16777215" to "0"
+            else -> "16769126" to "145" // Kuning sinematik (#FFE066)
         }
-        return result
+        return arrayListOf(
+            "--http-reconnect",
+            "--network-caching=${networkCachingMs.coerceIn(500, 10_000)}",
+            "--http-user-agent=${userAgent.ifBlank { DEFAULT_USER_AGENT }}",
+            "--freetype-color=$fgColorHex",
+            "--freetype-background-opacity=$bgOpacity",
+            "--freetype-outline-thickness=4"
+        )
     }
 
-    fun buildTrackSelectionParameters(
-        current: TrackSelectionParameters,
-        qualityLabel: String,
-        dataSaverEnabled: Boolean,
-        subtitlesDisabled: Boolean,
-        tracks: Tracks?,
-        selectedSubtitleTrackId: String?
-    ): TrackSelectionParameters {
-        val builder = current.buildUpon()
-        builder.clearVideoSizeConstraints()
-        builder.setMaxVideoBitrate(Int.MAX_VALUE)
+    /**
+     * Membangun opsi per-[org.videolan.libvlc.Media] untuk LibVLC sesuai [ResolvedStream]
+     * dan kebijakan header. Catatan: jika stream diproksi melalui LocalStreamProxy, header lengkap
+     * (`Origin`, `Cookie`, `Authorization`, per-stage headers) diteruskan oleh proxy.
+     */
+    fun buildMediaOptions(
+        stream: ResolvedStream,
+        effectivePlaybackUrl: String,
+        useHardwareDecoder: Boolean,
+        dataSaverEnabled: Boolean
+    ): List<String> {
+        val options = mutableListOf<String>()
+        val targetIsLoopbackProxy = effectivePlaybackUrl.startsWith("http://127.0.0.1:")
 
-        when (qualityLabel.lowercase()) {
-            "2160p" -> builder.setMaxVideoSize(3840, 2160)
-            "1440p" -> builder.setMaxVideoSize(2560, 1440)
-            "1080p" -> builder.setMaxVideoSize(1920, 1080)
-            "720p" -> builder.setMaxVideoSize(1280, 720)
-            "480p" -> builder.setMaxVideoSize(854, 480)
-            "360p" -> builder.setMaxVideoSize(640, 360)
-            else -> {
-                if (dataSaverEnabled) {
-                    builder.setMaxVideoSize(854, 480)
-                    builder.setMaxVideoBitrate(1_200_000)
-                }
+        val cachingMs = if (dataSaverEnabled) 2500 else 1500
+        options.add(":network-caching=$cachingMs")
+        options.add(":http-reconnect")
+
+        if (!targetIsLoopbackProxy) {
+            val ua = stream.requestPolicy.userAgent?.takeIf { it.isNotBlank() }
+                ?: stream.headers["User-Agent"]?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_USER_AGENT
+            options.add(":http-user-agent=$ua")
+
+            val referer = stream.requestPolicy.referer?.takeIf { it.isNotBlank() }
+                ?: stream.headers["Referer"]?.takeIf { it.isNotBlank() }
+            if (!referer.isNullOrBlank()) {
+                options.add(":http-referrer=$referer")
+            }
+
+            if (!stream.requestPolicy.cookie.isNullOrBlank()) {
+                options.add(":http-forward-cookies")
             }
         }
 
-        builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, subtitlesDisabled)
-        builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
-        if (!subtitlesDisabled && tracks != null && !selectedSubtitleTrackId.isNullOrBlank()) {
-            val parts = selectedSubtitleTrackId.split("_")
-            val gIdx = parts.getOrNull(0)?.toIntOrNull()
-            val tIdx = parts.getOrNull(1)?.toIntOrNull()
-            if (gIdx != null && tIdx != null) {
-                val group = tracks.groups.getOrNull(gIdx)
-                if (group != null && group.type == C.TRACK_TYPE_TEXT && tIdx in 0 until group.length) {
-                    builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(tIdx)))
-                }
-            }
+        if (!useHardwareDecoder) {
+            options.add(":avcodec-hw=none")
+            options.add(":no-mediacodec-dr")
         }
-
-        return builder.build()
+        return options
     }
 
-    fun buildMediaItem(stream: ResolvedStream): MediaItem {
-        val uri = Uri.parse(stream.url)
-        val builder = MediaItem.Builder().setUri(uri)
-
-        val detectedProtocol = if (stream.protocol != StreamProtocol.UNKNOWN) {
-            stream.protocol
-        } else when (stream.mediaType) {
-            StreamMediaType.HLS -> StreamProtocol.HLS
-            StreamMediaType.DASH -> StreamProtocol.DASH
-            StreamMediaType.PROGRESSIVE, StreamMediaType.MP4 -> StreamProtocol.PROGRESSIVE
-            else -> ProtocolDetector.detect(stream.url, stream.contentType, "")
+    fun filterSafeExternalSubtitles(subtitles: List<SubtitleTrack>): List<SubtitleTrack> {
+        return subtitles.filter { track ->
+            val clean = track.url.trim()
+            clean.startsWith("https://", ignoreCase = true) ||
+                clean.startsWith("http://", ignoreCase = true)
         }
-
-        val lower = stream.url.lowercase()
-        val mimeType: String? = when (detectedProtocol) {
-            StreamProtocol.HLS -> MimeTypes.APPLICATION_M3U8
-            StreamProtocol.DASH -> MimeTypes.APPLICATION_MPD
-            StreamProtocol.SMOOTH_STREAMING -> "application/vnd.ms-sstr+xml"
-            StreamProtocol.RTSP -> "application/x-rtsp"
-            StreamProtocol.PROGRESSIVE -> when (stream.container) {
-                ContainerFormat.WEBM -> MimeTypes.VIDEO_WEBM
-                ContainerFormat.MATROSKA -> MimeTypes.VIDEO_MATROSKA
-                ContainerFormat.MPEG_TS -> MimeTypes.VIDEO_MP2T
-                ContainerFormat.MP4, ContainerFormat.FMP4 -> MimeTypes.VIDEO_MP4
-                ContainerFormat.FLV -> "video/x-flv"
-                else -> when {
-                    lower.contains(".webm") || stream.contentType.contains("webm", ignoreCase = true) -> MimeTypes.VIDEO_WEBM
-                    lower.contains(".mkv") || stream.contentType.contains("matroska", ignoreCase = true) -> MimeTypes.VIDEO_MATROSKA
-                    lower.contains(".ts") || stream.contentType.contains("mp2t", ignoreCase = true) -> MimeTypes.VIDEO_MP2T
-                    lower.endsWith(".mp4") || lower.contains(".mp4?") || stream.contentType.contains("mp4", ignoreCase = true) -> MimeTypes.VIDEO_MP4
-                    else -> null
-                }
-            }
-            else -> null
-        }
-
-        if (mimeType != null) {
-            builder.setMimeType(mimeType)
-        }
-
-        if (stream.subtitles.isNotEmpty()) {
-            val subtitleConfigs = stream.subtitles.mapIndexed { idx, sub ->
-                val subMime = sub.mimeType ?: when {
-                    sub.url.contains(".srt", ignoreCase = true) -> MimeTypes.APPLICATION_SUBRIP
-                    sub.url.contains(".ass", ignoreCase = true) || sub.url.contains(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
-                    else -> MimeTypes.TEXT_VTT
-                }
-                MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                    .setMimeType(subMime)
-                    .setLanguage(sub.language)
-                    .setLabel(sub.label)
-                    .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
-                    .build()
-            }
-            builder.setSubtitleConfigurations(subtitleConfigs)
-        }
-
-        return builder.build()
     }
+
+    fun parseSubtitleUri(url: String): Uri? = runCatching { Uri.parse(url.trim()) }.getOrNull()
 
     fun sanitizeHeaders(customHeaders: Map<String, String>): MutableMap<String, String> {
         val safeHeaders = mutableMapOf<String, String>()
@@ -230,32 +200,72 @@ object PlayerTrackHelper {
         return safeHeaders
     }
 
-    fun toCaptionStyleCompat(styleName: String): CaptionStyleCompat {
-        return when {
-            styleName.contains("Putih", ignoreCase = true) -> CaptionStyleCompat(
-                AndroidColor.WHITE,
-                AndroidColor.argb(160, 0, 0, 0),
-                AndroidColor.TRANSPARENT,
-                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                AndroidColor.BLACK,
-                Typeface.SANS_SERIF
-            )
-            styleName.contains("Tanpa Latar", ignoreCase = true) || styleName.contains("Minimal", ignoreCase = true) -> CaptionStyleCompat(
-                AndroidColor.WHITE,
-                AndroidColor.TRANSPARENT,
-                AndroidColor.TRANSPARENT,
-                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                AndroidColor.BLACK,
-                Typeface.SANS_SERIF
-            )
-            else -> CaptionStyleCompat( // "Kuning Sinematik"
-                AndroidColor.rgb(255, 224, 102),
-                AndroidColor.argb(145, 0, 0, 0),
-                AndroidColor.TRANSPARENT,
-                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                AndroidColor.BLACK,
-                Typeface.SANS_SERIF
-            )
+    fun extractAudioTracks(mediaPlayer: MediaPlayer): List<PlayerAudioTrack> {
+        val activeId = runCatching { mediaPlayer.audioTrack }.getOrDefault(-1)
+        val raw = runCatching { mediaPlayer.audioTracks }.getOrNull() ?: return emptyList()
+        return raw
+            .filter { it.id >= 0 }
+            .mapIndexed { idx, desc ->
+                val cleanName = desc.name?.takeIf { it.isNotBlank() } ?: "Audio ${idx + 1}"
+                PlayerAudioTrack(
+                    id = desc.id,
+                    label = cleanName,
+                    isSelected = desc.id == activeId
+                )
+            }
+    }
+
+    fun extractSubtitleTracks(mediaPlayer: MediaPlayer): List<PlayerSubtitleTrack> {
+        val activeId = runCatching { mediaPlayer.spuTrack }.getOrDefault(-1)
+        val raw = runCatching { mediaPlayer.spuTracks }.getOrNull() ?: return emptyList()
+        return raw
+            .filter { it.id >= 0 }
+            .mapIndexed { idx, desc ->
+                val cleanName = desc.name?.takeIf { it.isNotBlank() } ?: "Subtitle ${idx + 1}"
+                PlayerSubtitleTrack(
+                    id = desc.id,
+                    label = cleanName,
+                    isSelected = desc.id == activeId
+                )
+            }
+    }
+
+    fun extractVideoMetadata(mediaPlayer: MediaPlayer): VlcTrackMetadata {
+        val videoTrack: IMedia.VideoTrack? = runCatching { mediaPlayer.currentVideoTrack }.getOrNull()
+        val width = videoTrack?.width ?: 0
+        val height = videoTrack?.height ?: 0
+        val codec = videoTrack?.codec?.trim().orEmpty()
+        val fps = if (videoTrack != null && videoTrack.frameRateDen > 0) {
+            videoTrack.frameRateNum.toFloat() / videoTrack.frameRateDen.toFloat()
+        } else {
+            0f
         }
+        val audioLabel = runCatching {
+            val activeAudioId = mediaPlayer.audioTrack
+            mediaPlayer.audioTracks
+                ?.firstOrNull { it.id == activeAudioId && it.id >= 0 }
+                ?.name
+                ?.trim()
+                .orEmpty()
+        }.getOrDefault("")
+
+        return VlcTrackMetadata(
+            videoWidth = width,
+            videoHeight = height,
+            videoCodec = codec,
+            audioCodec = audioLabel,
+            fps = fps,
+            resolutionLabel = formatResolutionLabel(height)
+        )
+    }
+
+    fun formatTrackLanguageLabel(langCode: String?): String {
+        val clean = langCode?.trim()?.takeIf { it.isNotEmpty() } ?: return ""
+        return runCatching {
+            Locale.forLanguageTag(clean)
+                .getDisplayLanguage(Locale.forLanguageTag("id-ID"))
+                .takeIf { it.isNotBlank() }
+                ?: clean.uppercase(Locale.US)
+        }.getOrDefault(clean.uppercase(Locale.US))
     }
 }

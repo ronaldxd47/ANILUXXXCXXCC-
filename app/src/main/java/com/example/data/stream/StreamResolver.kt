@@ -159,13 +159,13 @@ object StreamResolver {
             }
         }
 
-        // 4. Dynamic Headless Sniffing via WebView hanya jika static belum menemukan kandidat Exo-playable yang layak
-        val hasPlayableExoCandidate = candidates.any { cand ->
+        // 4. Dynamic Headless Sniffing via WebView hanya jika static belum menemukan kandidat LibVLC-playable yang layak
+        val hasPlayableNativeCandidate = candidates.any { cand ->
             (cand.isValidated || cand.validationStatus == ValidationStatus.REACHABLE || cand.validationStatus == ValidationStatus.INCONCLUSIVE) &&
                 cand.isDirectVideo &&
-                PlaybackRouter.route(cand) == PlaybackEngine.EXO
+                PlaybackRouter.route(cand) == PlaybackEngine.VLC
         }
-        if (!hasPlayableExoCandidate && !resolutionCtx.isExpired()) {
+        if (!hasPlayableNativeCandidate && !resolutionCtx.isExpired()) {
             try {
                 val dynamicCandidates = HeadlessStreamExtractor.extractCandidateStreams(context, cleanUrl)
                 for (dyn in dynamicCandidates) {

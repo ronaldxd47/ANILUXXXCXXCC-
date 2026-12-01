@@ -17,12 +17,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.playback.EpisodeChapterMarker
+import com.example.playback.PlayerAspectRatio
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.TextPrimary
 
 /**
- * Orkestrator overlay kontrol video player Editorial Midnight Cinema.
+ * Orkestrator overlay kontrol video player Editorial Midnight Cinema untuk LibVLC.
  * Menggabungkan [PlayerTopBar], [PlayerCenterControls], [PlayerBottomBar], serta status kunci layar.
  */
 @Composable
@@ -32,24 +34,26 @@ fun PlayerControlsOverlay(
     currentPosition: Long,
     duration: Long,
     playbackSpeed: Float,
-    bandwidthSpeedText: String,
     currentServerName: String,
-    resizeMode: Int,
+    aspectRatio: PlayerAspectRatio,
     isLocked: Boolean,
     isFullscreen: Boolean,
     batteryLevel: Int,
     currentTimeString: String,
     currentEpisodeIndex: Int,
     totalEpisodes: Int,
+    isBuffering: Boolean = false,
     bufferedPosition: Long = 0L,
-    actualResolution: String = "",
+    resolutionCodecBadge: String = "",
+    usingSoftwareDecoder: Boolean = false,
     hasSubtitles: Boolean = false,
     subtitlesEnabled: Boolean = false,
+    audioTrackCount: Int = 0,
     hasPrevEpisode: Boolean = currentEpisodeIndex > 0,
     hasNextEpisode: Boolean = currentEpisodeIndex in 0 until (totalEpisodes - 1),
     showSkipIntro: Boolean = false,
     skipChapterLabel: String = "+85d",
-    chapterMarkers: List<com.example.playback.EpisodeChapterMarker> = emptyList(),
+    chapterMarkers: List<EpisodeChapterMarker> = emptyList(),
     onPlayPauseToggle: () -> Unit,
     onSeek: (Long) -> Unit,
     onScrubStateChanged: (Boolean) -> Unit = {},
@@ -121,37 +125,41 @@ fun PlayerControlsOverlay(
                     isFullscreen = isFullscreen,
                     batteryLevel = batteryLevel,
                     currentTimeString = currentTimeString,
-                    bandwidthSpeedText = bandwidthSpeedText,
-                    actualResolution = actualResolution,
+                    resolutionCodecBadge = resolutionCodecBadge,
+                    usingSoftwareDecoder = usingSoftwareDecoder,
                     onBack = onBack,
                     onSwitchToWeb = onSwitchToWeb,
                     onSettingsClick = onSettingsClick,
                     onLockToggle = onLockToggle
                 )
 
-                PlayerCenterControls(
-                    isPlaying = isPlaying,
-                    isFullscreen = isFullscreen,
-                    hasPrevEpisode = hasPrevEpisode,
-                    hasNextEpisode = hasNextEpisode,
-                    onPlayPauseToggle = onPlayPauseToggle,
-                    onRewind10 = onRewind10,
-                    onForward10 = onForward10,
-                    onPrevEpisode = {
-                        if (hasPrevEpisode) {
-                            onPrevEpisode()
-                        } else if (currentEpisodeIndex > 0) {
-                            onEpisodeChange(currentEpisodeIndex - 1)
+                if (isBuffering) {
+                    Spacer(modifier = Modifier.height(1.dp))
+                } else {
+                    PlayerCenterControls(
+                        isPlaying = isPlaying,
+                        isFullscreen = isFullscreen,
+                        hasPrevEpisode = hasPrevEpisode,
+                        hasNextEpisode = hasNextEpisode,
+                        onPlayPauseToggle = onPlayPauseToggle,
+                        onRewind10 = onRewind10,
+                        onForward10 = onForward10,
+                        onPrevEpisode = {
+                            if (hasPrevEpisode) {
+                                onPrevEpisode()
+                            } else if (currentEpisodeIndex > 0) {
+                                onEpisodeChange(currentEpisodeIndex - 1)
+                            }
+                        },
+                        onNextEpisode = {
+                            if (hasNextEpisode) {
+                                onNextEpisode()
+                            } else if (currentEpisodeIndex < totalEpisodes - 1) {
+                                onEpisodeChange(currentEpisodeIndex + 1)
+                            }
                         }
-                    },
-                    onNextEpisode = {
-                        if (hasNextEpisode) {
-                            onNextEpisode()
-                        } else if (currentEpisodeIndex < totalEpisodes - 1) {
-                            onEpisodeChange(currentEpisodeIndex + 1)
-                        }
-                    }
-                )
+                    )
+                }
 
                 PlayerBottomBar(
                     currentPosition = currentPosition,
@@ -159,17 +167,19 @@ fun PlayerControlsOverlay(
                     duration = duration,
                     playbackSpeed = playbackSpeed,
                     currentServerName = currentServerName,
-                    resizeMode = resizeMode,
+                    aspectRatio = aspectRatio,
                     isFullscreen = isFullscreen,
                     showSkipIntro = showSkipIntro,
                     skipChapterLabel = skipChapterLabel,
                     chapterMarkers = chapterMarkers,
                     hasSubtitles = hasSubtitles,
                     subtitlesEnabled = subtitlesEnabled,
+                    audioTrackCount = audioTrackCount,
                     onSeek = onSeek,
                     onScrubStateChanged = onScrubStateChanged,
                     onSkipIntro = onSkipIntro,
                     onToggleSubtitle = onToggleSubtitle,
+                    onOpenAudioTracks = onSettingsClick,
                     onPlaybackSpeedCycle = onPlaybackSpeedCycle,
                     onServerSelectorClick = onServerSelectorClick,
                     onToggleAspectRatio = onToggleAspectRatio,

@@ -1,6 +1,5 @@
 package com.example.ui.player.controls
 
-import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,41 +18,39 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
+import com.example.playback.PlaybackEngineState
+import com.example.playback.PlayerAspectRatio
+import com.example.playback.PlayerAudioTrack
 import com.example.playback.PlayerSubtitleTrack
+import com.example.playback.VlcTrackMetadata
 import com.example.ui.theme.ObsidianBorder
 
 /**
- * Dialog Pengaturan Player untuk memilih Kecepatan Pemutaran (Playback Speed),
- * Rasio Layar, Kualitas Video dinamis dari track HLS/DASH, dan Track Subtitle aktif.
+ * Dialog Pengaturan Player berbasis kemampuan aktual LibVLC:
+ * Kecepatan Pemutaran, Rasio Layar, Track Audio, Track Subtitle, dan Diagnostik Engine LibVLC.
  */
-@OptIn(UnstableApi::class)
-@kotlin.OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlayerSettingsDialog(
     playbackSpeed: Float,
-    currentQuality: String,
-    availableQualities: List<String> = listOf("Auto", "1080p", "720p", "480p", "360p"),
+    aspectRatio: PlayerAspectRatio = PlayerAspectRatio.BEST_FIT,
+    availableAudioTracks: List<PlayerAudioTrack> = emptyList(),
+    selectedAudioTrackId: Int? = null,
     availableSubtitles: List<PlayerSubtitleTrack> = emptyList(),
-    selectedSubtitleId: String? = null,
+    selectedSubtitleId: Int? = null,
     subtitlesDisabled: Boolean = false,
-    resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
     currentServerName: String = "",
-    actualResolution: String = "",
+    trackMetadata: VlcTrackMetadata = VlcTrackMetadata(),
+    engineState: PlaybackEngineState = PlaybackEngineState.IDLE,
+    voutCount: Int = 0,
+    usingSoftwareDecoder: Boolean = false,
     onSpeedSelected: (Float) -> Unit,
-    onQualitySelected: (String) -> Unit,
-    onSubtitleSelected: (String?) -> Unit = {},
-    onAspectRatioSelected: (Int) -> Unit = {},
+    onAspectRatioSelected: (PlayerAspectRatio) -> Unit = {},
+    onAudioTrackSelected: (Int) -> Unit = {},
+    onSubtitleSelected: (Int?) -> Unit = {},
     onDismissRequest: () -> Unit
 ) {
     val speedOptions = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-    val qualityList = availableQualities.ifEmpty { listOf("Auto", "1080p", "720p", "480p", "360p") }
-    val aspectOptions = listOf(
-        Triple("Pas", AspectRatioFrameLayout.RESIZE_MODE_FIT, "aspect_option_fit"),
-        Triple("Zoom", AspectRatioFrameLayout.RESIZE_MODE_ZOOM, "aspect_option_zoom"),
-        Triple("Penuh", AspectRatioFrameLayout.RESIZE_MODE_FILL, "aspect_option_fill")
-    )
 
     AlertDialog(
         onDismissRequest = onDismissRequest,
@@ -108,48 +105,44 @@ fun PlayerSettingsDialog(
                     style = MaterialTheme.typography.labelLarge
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    aspectOptions.forEach { (label, mode, tag) ->
-                        val isSelected = resizeMode == mode
-                        SettingsOptionChip(
-                            label = label,
-                            isSelected = isSelected,
-                            testTag = tag,
-                            onClick = { onAspectRatioSelected(mode) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                val qualityHeader = if (currentQuality.equals("Auto", ignoreCase = true) && actualResolution.isNotBlank()) {
-                    "Resolusi Video (Aktif: $actualResolution)"
-                } else {
-                    "Resolusi Video"
-                }
-                Text(
-                    text = qualityHeader,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelLarge
-                )
-                Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    qualityList.forEach { res ->
-                        val isSelected = currentQuality.equals(res, ignoreCase = true)
+                    PlayerAspectRatio.entries.forEach { ratio ->
                         SettingsOptionChip(
-                            label = res,
-                            isSelected = isSelected,
-                            testTag = "quality_option_$res",
-                            onClick = { onQualitySelected(res) }
+                            label = ratio.label,
+                            isSelected = aspectRatio == ratio,
+                            testTag = "aspect_option_${ratio.name.lowercase()}",
+                            onClick = { onAspectRatioSelected(ratio) }
                         )
+                    }
+                }
+
+                if (availableAudioTracks.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Text(
+                        text = "Track Audio",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        availableAudioTracks.forEach { audio ->
+                            val isSelected = selectedAudioTrackId == audio.id ||
+                                (selectedAudioTrackId == null && audio.isSelected)
+                            SettingsOptionChip(
+                                label = audio.label,
+                                isSelected = isSelected,
+                                testTag = "audio_option_${audio.id}",
+                                onClick = { onAudioTrackSelected(audio.id) }
+                            )
+                        }
                     }
                 }
 
@@ -188,26 +181,34 @@ fun PlayerSettingsDialog(
                     }
                 }
 
-                if (currentServerName.isNotBlank() || actualResolution.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(18.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, ObsidianBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        val parts = buildList {
-                            add("Engine: ExoPlayer")
-                            if (currentServerName.isNotBlank()) add("Server: $currentServerName")
-                            if (actualResolution.isNotBlank()) add("Output: $actualResolution")
+                Spacer(modifier = Modifier.height(18.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ObsidianBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("player_diagnostics_card")
+                ) {
+                    val diagnosticLines = buildList {
+                        add("Engine: LibVLC (${if (usingSoftwareDecoder) "Software Decoder" else "Hardware Decoder"})")
+                        if (currentServerName.isNotBlank()) add("Server: $currentServerName")
+                        add("Status: ${engineState.name} • Vout: $voutCount")
+                        if (trackMetadata.videoWidth > 0 && trackMetadata.videoHeight > 0) {
+                            val fpsStr = if (trackMetadata.fps > 1f) " @ ${trackMetadata.fps.toInt()}fps" else ""
+                            val codecStr = trackMetadata.videoCodec.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                            add("Video: ${trackMetadata.videoWidth}x${trackMetadata.videoHeight}$fpsStr$codecStr")
                         }
-                        Text(
-                            text = parts.joinToString(" • "),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                        )
+                        if (trackMetadata.audioCodec.isNotBlank()) {
+                            add("Audio: ${trackMetadata.audioCodec}")
+                        }
                     }
+                    Text(
+                        text = diagnosticLines.joinToString("\n"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                    )
                 }
             }
         },

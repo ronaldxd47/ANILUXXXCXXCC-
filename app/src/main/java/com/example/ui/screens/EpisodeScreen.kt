@@ -22,6 +22,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -31,7 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AnimeSource
 import com.example.ui.AnimeViewModel
-import com.example.ui.ExoVideoPlayer
+import com.example.ui.VlcVideoPlayer
 import com.example.ui.UiState
 import com.example.ui.components.ErrorStateView
 import com.example.ui.components.MetaTagChip
@@ -54,6 +55,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
     ) {
         when (val state = episodeDetailState) {
             is UiState.Loading -> {
@@ -136,8 +138,6 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
                 ) {
-                    Spacer(modifier = Modifier.statusBarsPadding())
-
                     // Minimal Top Theater Header
                     Row(
                         modifier = Modifier
@@ -183,11 +183,12 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(16f / 9f)
-                            .background(Color.Black),
+                            .background(Color.Black)
+                            .clipToBounds(),
                         contentAlignment = Alignment.Center
                     ) {
                         key(activeEpisodeUrl) {
-                            ExoVideoPlayer(
+                            VlcVideoPlayer(
                                 title = detail.title,
                                 streamUrl = activeIframeUrl,
                                 streamEmbeds = detail.streamEmbeds,
@@ -212,7 +213,6 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                                 hardwareAccel = playbackPrefs.hardwareAccel,
                                 dataSaver = playbackPrefs.dataSaver,
                                 autoPlayNext = playbackPrefs.autoPlayNext,
-                                defaultQuality = playbackPrefs.defaultQuality,
                                 subtitleStyle = playbackPrefs.subtitleStyle,
                                 chapters = episodeChapters,
                                 onSaveProgress = { posMs, durMs ->

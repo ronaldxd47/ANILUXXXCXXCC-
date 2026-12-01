@@ -5,9 +5,10 @@ import com.example.data.stream.model.StreamCandidate
 
 /**
  * Representasi engine playback aktif.
+ * Direct stream menggunakan [VLC] (VideoLAN LibVLC), sedangkan iframe/embed hoster menggunakan [WEBVIEW].
  */
 enum class PlaybackEngine {
-    EXO,
+    VLC,
     WEBVIEW
 }
 
@@ -21,51 +22,55 @@ sealed class PlaybackAction {
     data class NextCandidate(val candidate: StreamCandidate, val reason: String) : PlaybackAction()
 
     /**
-     * Meminta ViewModel/Resolver untuk melakukan resolve ulang (fresh token / signed URL)
+     * Meminta Controller/Resolver untuk melakukan resolve ulang (fresh token / signed URL).
      */
     data class ReResolve(val reason: String) : PlaybackAction()
 
     /**
-     * Mengulang pemutaran ExoPlayer dengan backoff singkat
+     * Mengulang pemutaran LibVLC dengan backoff singkat (opsional memaksa software decoder).
      */
-    data class RetryExo(val delayMs: Long = 1000L) : PlaybackAction()
+    data class RetryNative(
+        val delayMs: Long = 1000L,
+        val forceSoftwareDecoder: Boolean = false
+    ) : PlaybackAction()
 
     /**
-     * Alihkan pemutaran ke Web Sandbox Player (HLS.js / iframe)
+     * Alihkan pemutaran ke Web Sandbox Player (khusus iframe/embed atau fallback darurat).
      */
     data class FallbackToWeb(val reason: String) : PlaybackAction()
 
     /**
-     * Error fatal yang tidak bisa dipulihkan (tampilkan UI error ke pengguna)
+     * Error fatal yang tidak bisa dipulihkan otomatis (tampilkan UI error + opsi aksi ke pengguna).
      */
     data class FatalError(val userFriendlyMessage: String) : PlaybackAction()
 }
 
 /**
- * State machine untuk melacak sesi pemutaran, mencegah infinite loop switching antara Exo dan Web,
+ * State machine untuk melacak sesi pemutaran, mencegah infinite loop switching antara LibVLC dan WebView,
  * serta mengelola candidate fallback traversal.
  */
 data class PlaybackSession(
     val streamUrl: String,
     val serverName: String,
-    val activeEngine: PlaybackEngine = PlaybackEngine.EXO,
+    val activeEngine: PlaybackEngine = PlaybackEngine.VLC,
     val resolvedStream: ResolvedStream? = null,
     val candidates: List<StreamCandidate> = emptyList(),
     val currentCandidateIndex: Int = 0,
-    val exoAttempts: Int = 0,
+    val nativeAttempts: Int = 0,
     val webAttempts: Int = 0,
     val reResolveCount: Int = 0,
     val maxReResolves: Int = 1,
-    val maxExoRetries: Int = 2
+    val maxNativeRetries: Int = 2,
+    val softwareFallbackAttempted: Boolean = false
 ) {
     val canReResolve: Boolean
         get() = reResolveCount < maxReResolves
 
-    val canRetryExo: Boolean
-        get() = exoAttempts < maxExoRetries
+    val canRetryNative: Boolean
+        get() = nativeAttempts < maxNativeRetries
 
     val canFallbackToWeb: Boolean
-        get() = activeEngine == PlaybackEngine.EXO && webAttempts == 0
+        get() = activeEngine == PlaybackEngine.VLC && webAttempts == 0
 
     val hasNextCandidate: Boolean
         get() = currentCandidateIndex + 1 < candidates.size
@@ -73,9 +78,14 @@ data class PlaybackSession(
     val nextCandidate: StreamCandidate?
         get() = if (hasNextCandidate) candidates[currentCandidateIndex + 1] else null
 
-    fun recordExoAttempt(): PlaybackSession = copy(exoAttempts = exoAttempts + 1)
+    fun recordNativeAttempt(softwareDecoderUsed: Boolean = softwareFallbackAttempted): PlaybackSession =
+        copy(
+            nativeAttempts = nativeAttempts + 1,
+            softwareFallbackAttempted = softwareFallbackAttempted || softwareDecoderUsed
+        )
 
-    fun recordWebAttempt(): PlaybackSession = copy(webAttempts = webAttempts + 1, activeEngine = PlaybackEngine.WEBVIEW)
+    fun recordWebAttempt(): PlaybackSession =
+        copy(webAttempts = webAttempts + 1, activeEngine = PlaybackEngine.WEBVIEW)
 
     fun advanceToNextCandidate(): PlaybackSession {
         if (!hasNextCandidate) return this
@@ -85,7 +95,8 @@ data class PlaybackSession(
             currentCandidateIndex = nextIdx,
             resolvedStream = cand.toResolvedStream(),
             streamUrl = cand.url,
-            exoAttempts = 0
+            nativeAttempts = 0,
+            softwareFallbackAttempted = false
         )
     }
 
@@ -93,7 +104,8 @@ data class PlaybackSession(
         resolvedStream = newStream,
         streamUrl = newStream.url,
         reResolveCount = reResolveCount + 1,
-        exoAttempts = 0 // Reset attempt counter for new fresh stream
+        nativeAttempts = 0,
+        softwareFallbackAttempted = false
     )
 
     fun switchToWeb(): PlaybackSession = copy(

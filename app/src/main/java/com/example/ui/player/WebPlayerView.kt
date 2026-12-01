@@ -43,7 +43,7 @@ fun WebPlayerView(
     url: String,
     title: String,
     onBack: () -> Unit,
-    onSwitchToExo: () -> Unit,
+    onSwitchToNative: () -> Unit,
     onOpenServerSelector: () -> Unit,
     onToggleFullscreen: () -> Unit,
     isFullscreen: Boolean,
@@ -265,7 +265,7 @@ fun WebPlayerView(
         WebPlayerTopBar(
             isFullscreen = isFullscreen,
             onBack = onBack,
-            onSwitchToExo = onSwitchToExo,
+            onSwitchToNative = onSwitchToNative,
             onReload = {
                 if (rendererCrashed) {
                     rendererCrashed = false
@@ -285,7 +285,7 @@ fun WebPlayerView(
                     rendererCrashed = false
                     renderEpoch++
                 },
-                onSwitchToExo = onSwitchToExo
+                onSwitchToNative = onSwitchToNative
             )
         } else if (isLoading) {
             WebPlayerLoadingOverlay(loadProgress = loadProgress)

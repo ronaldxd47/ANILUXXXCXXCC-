@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Enforce HTTPS across the application; HTTP fallback routes cleanly via sandboxed WebView or HTTPS candidate -->
+    <!-- Enforce HTTPS for all external servers; cleartext is permitted strictly on 127.0.0.1 for LocalStreamProxy -->
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
 </network-security-config>

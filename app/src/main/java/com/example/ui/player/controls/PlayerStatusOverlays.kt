@@ -7,6 +7,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -17,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.ObsidianBorder
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
@@ -83,12 +85,18 @@ fun ResolvingOverlay(
 }
 
 /**
- * Indikator buffering kompak ketika ExoPlayer sedang memuat segmen video berikutnya.
+ * Indikator buffering kompak dengan persentase buffer aktual dari LibVLC.
  */
 @Composable
 fun BufferingOverlay(
+    bufferingPercent: Int = 0,
     modifier: Modifier = Modifier
 ) {
+    val label = if (bufferingPercent in 1..99) {
+        "Memuat video ($bufferingPercent%)..."
+    } else {
+        "Memuat video..."
+    }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
@@ -109,7 +117,7 @@ fun BufferingOverlay(
                     modifier = Modifier.size(22.dp)
                 )
                 Text(
-                    text = "Memuat video...",
+                    text = label,
                     color = TextPrimary,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium
@@ -120,14 +128,81 @@ fun BufferingOverlay(
 }
 
 /**
+ * Banner diagnostik non-fatal ketika audio berjalan tetapi output video belum tersedia (`vout == 0` atau audio-only).
+ */
+@Composable
+fun VideoOutputWarningBanner(
+    isAudioOnly: Boolean,
+    canTrySoftwareDecoder: Boolean,
+    onRetrySoftwareDecoder: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 54.dp),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        Surface(
+            color = ObsidianSurfaceElevated.copy(alpha = 0.94f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .widthIn(max = 420.dp)
+                .testTag("player_vout_warning_banner")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.VideocamOff,
+                    contentDescription = "Output video tidak tersedia",
+                    tint = AmberGold,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = if (isAudioOnly) {
+                        "Stream hanya berisi audio tanpa gambar video."
+                    } else {
+                        "Audio berjalan tetapi gambar video belum muncul."
+                    },
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                if (canTrySoftwareDecoder) {
+                    TextButton(
+                        onClick = onRetrySoftwareDecoder,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_banner_sw_decoder_btn")
+                    ) {
+                        Text(
+                            text = "Decoder SW",
+                            color = AmberGold,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Overlay error pemutaran dengan layout FlowRow responsif agar tombol pemulihan
- * (Coba Ulang, Web Player, Ganti Server) tidak terpotong di layar sempit.
+ * (Coba Ulang, Decoder Software, Web Player, Ganti Server) tidak terpotong di layar sempit.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaybackErrorOverlay(
     errorMessage: String,
+    canTrySoftwareDecoder: Boolean = false,
     onRetry: () -> Unit,
+    onRetrySoftwareDecoder: () -> Unit = {},
     onSwitchToWeb: () -> Unit,
     onOpenServerSelector: () -> Unit,
     modifier: Modifier = Modifier
@@ -194,6 +269,19 @@ fun PlaybackErrorOverlay(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Coba Ulang", style = MaterialTheme.typography.labelMedium)
+                    }
+
+                    if (canTrySoftwareDecoder) {
+                        OutlinedButton(
+                            onClick = onRetrySoftwareDecoder,
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AmberGold),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("player_error_sw_decoder_btn")
+                        ) {
+                            Text("Decoder Software", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
 
                     OutlinedButton(

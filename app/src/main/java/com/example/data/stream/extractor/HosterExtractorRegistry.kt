@@ -12,6 +12,7 @@ object HosterExtractorRegistry {
 
     private val extractors: List<HosterExtractor> = listOf(
         BloggerExtractor(),
+        OkRuExtractor(),
         PackedHosterExtractor(),
         GenericHtmlMediaExtractor()
     ).sortedBy { it.priority }

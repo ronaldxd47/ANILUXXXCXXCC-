@@ -4,39 +4,33 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.BatteryManager
-import androidx.annotation.OptIn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.data.StreamEmbed
 import com.example.playback.EpisodePlaybackChapters
 import com.example.playback.PlaybackController
 import com.example.playback.PlayerDeviceControlHelper
-import com.example.ui.player.controls.ExoPlayerStage
 import com.example.ui.player.controls.FullscreenPlayerDialog
 import com.example.ui.player.controls.PlayerAdjustmentType
 import com.example.ui.player.controls.PlayerSettingsDialog
 import com.example.ui.player.controls.ServerSelectorDialog
+import com.example.ui.player.controls.VlcPlayerStage
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Komponen Utama Video Player (Thin UI Orchestrator).
- * Mengobservasi StateFlow [PlayerManager] dan [PlaybackController], mengelola siklus hidup player,
- * fullscreen window insets, serta mendelegasikan rendering stage ke [ExoPlayerStage].
+ * Komponen Utama Video Player LibVLC (Thin UI Orchestrator).
+ * Mengobservasi StateFlow [PlayerManager] dan [PlaybackController], mengelola siklus hidup LibVLC,
+ * posisi resume episode, fullscreen window insets, serta mendelegasikan rendering stage ke [VlcPlayerStage].
  */
-@OptIn(UnstableApi::class)
 @Composable
-fun ExoVideoPlayer(
+fun VlcVideoPlayer(
     title: String,
     streamUrl: String,
     streamEmbeds: List<StreamEmbed>,
@@ -53,7 +47,6 @@ fun ExoVideoPlayer(
     hardwareAccel: Boolean = true,
     dataSaver: Boolean = false,
     autoPlayNext: Boolean = true,
-    defaultQuality: String = "Auto",
     subtitleStyle: String = "Kuning Sinematik",
     chapters: EpisodePlaybackChapters = EpisodePlaybackChapters(),
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
@@ -69,18 +62,24 @@ fun ExoVideoPlayer(
     val controller = remember(context, playerManager) { PlaybackController(context, playerManager, scope) }
 
     val controllerState by controller.state.collectAsStateWithLifecycle()
-    val exoPlayer by playerManager.playerFlow.collectAsStateWithLifecycle()
+    val engineState by playerManager.engineState.collectAsStateWithLifecycle()
     val isPlayingState by playerManager.isPlaying.collectAsStateWithLifecycle()
     val isBuffering by playerManager.isBuffering.collectAsStateWithLifecycle()
+    val bufferingPercent by playerManager.bufferingPercent.collectAsStateWithLifecycle()
     val playerPosition by playerManager.currentPosition.collectAsStateWithLifecycle()
-    val playerBufferedPosition by playerManager.bufferedPosition.collectAsStateWithLifecycle()
     val playerDuration by playerManager.duration.collectAsStateWithLifecycle()
-    val availableQualities by playerManager.availableQualities.collectAsStateWithLifecycle()
-    val currentQuality by playerManager.currentQuality.collectAsStateWithLifecycle()
+    val voutCount by playerManager.voutCount.collectAsStateWithLifecycle()
+    val isAudioOnly by playerManager.isAudioOnly.collectAsStateWithLifecycle()
+    val noVideoOutputDetected by playerManager.noVideoOutputDetected.collectAsStateWithLifecycle()
+    val usingSoftwareDecoder by playerManager.usingSoftwareDecoder.collectAsStateWithLifecycle()
+    val trackMetadata by playerManager.trackMetadata.collectAsStateWithLifecycle()
     val actualResolution by playerManager.actualVideoResolution.collectAsStateWithLifecycle()
+    val availableAudioTracks by playerManager.availableAudioTracks.collectAsStateWithLifecycle()
+    val selectedAudioTrackId by playerManager.selectedAudioTrackId.collectAsStateWithLifecycle()
     val availableSubtitles by playerManager.availableSubtitles.collectAsStateWithLifecycle()
     val selectedSubtitleId by playerManager.selectedSubtitleId.collectAsStateWithLifecycle()
     val subtitlesDisabled by playerManager.subtitlesDisabled.collectAsStateWithLifecycle()
+    val aspectRatio by playerManager.aspectRatio.collectAsStateWithLifecycle()
 
     var currentServerName by remember(streamUrl) {
         val embed = streamEmbeds.find { it.iframeUrl == streamUrl }
@@ -93,7 +92,6 @@ fun ExoVideoPlayer(
     var isLocked by remember { mutableStateOf(false) }
     var isSeeking by remember { mutableStateOf(false) }
     var controlsInteractionTick by remember { mutableLongStateOf(0L) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var isSpeedBoosted by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
@@ -118,32 +116,34 @@ fun ExoVideoPlayer(
     var aspectToastLabel by remember { mutableStateOf<String?>(null) }
     var aspectToastTrigger by remember { mutableLongStateOf(0L) }
 
-    var bandwidthSpeedText by remember { mutableStateOf("Auto") }
     var showNextCountdown by remember(streamUrl) { mutableStateOf(false) }
     var nextCountdownSeconds by remember(streamUrl) { mutableIntStateOf(5) }
     var currentTimeString by remember { mutableStateOf("") }
     var batteryLevel by remember { mutableIntStateOf(-1) }
 
-    val captionStyle = remember(subtitleStyle) {
-        PlayerManager.toCaptionStyleCompat(subtitleStyle)
-    }
-
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
     val latestAutoPlayNext by rememberUpdatedState(autoPlayNext)
     val latestHasNextEpisode by rememberUpdatedState(hasNextEpisode)
 
-    LaunchedEffect(hardwareAccel, dataSaver, defaultQuality) {
+    val resolutionCodecBadge = remember(actualResolution, trackMetadata) {
+        buildList {
+            if (actualResolution.isNotBlank()) add(actualResolution)
+            if (trackMetadata.videoCodec.isNotBlank()) add(trackMetadata.videoCodec.uppercase(Locale.US))
+        }.joinToString(" • ")
+    }
+
+    LaunchedEffect(hardwareAccel, dataSaver, subtitleStyle) {
         playerManager.configureOptions(
             hardwareAccel = hardwareAccel,
             dataSaver = dataSaver,
-            defaultQuality = defaultQuality
+            subtitleStyle = subtitleStyle
         )
     }
 
     DisposableEffect(lifecycleOwner, playerManager) {
         playerManager.attachLifecycle(lifecycleOwner)
 
-        val listener = object : Player.Listener {
+        val listener = object : VlcPlaybackListener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isPlaying) {
                     val (pos, dur) = playerManager.syncPlaybackProgress()
@@ -154,28 +154,25 @@ fun ExoVideoPlayer(
                 }
             }
 
-            override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) {
-                    val (_, dur) = playerManager.syncPlaybackProgress()
-                    if (dur > 0L) {
-                        latestOnSaveProgress(dur, dur)
-                    }
-                    if (latestAutoPlayNext && latestHasNextEpisode) {
-                        nextCountdownSeconds = 5
-                        showNextCountdown = true
-                    }
+            override fun onPlaybackEnded() {
+                val (_, dur) = playerManager.syncPlaybackProgress()
+                if (dur > 0L) {
+                    latestOnSaveProgress(dur, dur)
+                }
+                if (latestAutoPlayNext && latestHasNextEpisode) {
+                    nextCountdownSeconds = 5
+                    showNextCountdown = true
                 }
             }
 
-            override fun onPlayerError(error: PlaybackException) {
+            override fun onPlaybackFailure(failure: PlayerFailure) {
                 val (pos, _) = playerManager.syncPlaybackProgress()
-                controller.handlePlayerError(error, pos)
+                controller.handlePlayerFailure(failure, pos.coerceAtLeast(episodeResumePositionMs))
             }
         }
 
         playerManager.initializePlayer(
-            refererUrl = streamUrl,
-            externalListener = listener,
+            listener = listener,
             hardwareAccel = hardwareAccel
         )
 
@@ -255,7 +252,6 @@ fun ExoVideoPlayer(
             if (pos > 0L) {
                 episodeResumePositionMs = pos
             }
-            bandwidthSpeedText = playerManager.getFormattedBandwidthSpeed()
             ticks++
             if (ticks % 5 == 0 && pos > 0L) {
                 latestOnSaveProgress(pos, dur)
@@ -265,9 +261,8 @@ fun ExoVideoPlayer(
     }
 
     val seekRelative: (Long) -> Long = { deltaMs ->
-        val p = playerManager.player ?: exoPlayer
-        val basePos = p?.currentPosition?.coerceAtLeast(0L) ?: playerPosition
-        val rawDur = p?.duration?.takeIf { it > 0L } ?: playerDuration
+        val basePos = playerPosition.coerceAtLeast(0L)
+        val rawDur = playerDuration.takeIf { it > 0L } ?: 0L
         val target = if (rawDur > 0L) {
             (basePos + deltaMs).coerceIn(0L, rawDur)
         } else {
@@ -283,26 +278,28 @@ fun ExoVideoPlayer(
     }
 
     val stageSlot: @Composable (Boolean, Modifier) -> Unit = { fullscreenMode, stageModifier ->
-        ExoPlayerStage(
+        VlcPlayerStage(
             title = title,
             activeStreamUrl = activeStreamUrl,
             currentServerName = currentServerName,
             controllerState = controllerState,
-            exoPlayer = exoPlayer,
             isPlaying = isPlayingState,
             isBuffering = isBuffering,
+            bufferingPercent = bufferingPercent,
+            isAudioOnly = isAudioOnly,
+            noVideoOutputDetected = noVideoOutputDetected,
+            usingSoftwareDecoder = usingSoftwareDecoder,
             currentPosition = playerPosition,
-            bufferedPosition = playerBufferedPosition,
+            bufferedPosition = 0L,
             duration = playerDuration,
             playbackSpeed = playbackSpeed,
             isSpeedBoosted = isSpeedBoosted,
-            bandwidthSpeedText = bandwidthSpeedText,
-            actualResolution = actualResolution,
+            resolutionCodecBadge = resolutionCodecBadge,
             hasSubtitles = availableSubtitles.isNotEmpty(),
             subtitlesEnabled = !subtitlesDisabled && availableSubtitles.isNotEmpty(),
-            resizeMode = resizeMode,
+            audioTrackCount = availableAudioTracks.size,
+            aspectRatio = aspectRatio,
             aspectToastLabel = aspectToastLabel,
-            captionStyle = captionStyle,
             showControls = showControls,
             isLocked = isLocked,
             isFullscreen = fullscreenMode,
@@ -326,6 +323,8 @@ fun ExoVideoPlayer(
             doubleTapSeekAmount = doubleTapSeekAmount,
             adjustmentType = activeAdjustmentType,
             adjustmentPercent = activeAdjustmentPercent,
+            onAttachVideoLayout = { layout -> playerManager.attachVideoLayout(layout) },
+            onDetachVideoLayout = { layout -> playerManager.detachVideoLayout(layout) },
             onTapSurface = {
                 showControls = !showControls
                 if (showControls) controlsInteractionTick++
@@ -446,12 +445,14 @@ fun ExoVideoPlayer(
             onSettingsClick = { showSettingsDialog = true },
             onServerSelectorClick = { showServerSelector = true },
             onSwitchToWeb = { controller.switchToWebManual() },
-            onSwitchToExo = { controller.switchToExoManual(episodeResumePositionMs) },
+            onSwitchToNative = { controller.switchToNativeManual(episodeResumePositionMs) },
             onRetry = { controller.retryManual(episodeResumePositionMs) },
+            onRetrySoftwareDecoder = {
+                controller.retryManual(episodeResumePositionMs, forceSoftwareDecoder = true)
+            },
             onToggleAspectRatio = {
-                val nextMode = PlayerDeviceControlHelper.nextResizeMode(resizeMode)
-                resizeMode = nextMode
-                aspectToastLabel = PlayerDeviceControlHelper.resizeModeLabel(nextMode)
+                val nextRatio = playerManager.cycleAspectRatio()
+                aspectToastLabel = PlayerDeviceControlHelper.aspectRatioLabel(nextRatio)
                 aspectToastTrigger++
                 controlsInteractionTick++
             },
@@ -481,30 +482,33 @@ fun ExoVideoPlayer(
     if (showSettingsDialog) {
         PlayerSettingsDialog(
             playbackSpeed = playbackSpeed,
-            currentQuality = currentQuality,
-            availableQualities = availableQualities,
+            aspectRatio = aspectRatio,
+            availableAudioTracks = availableAudioTracks,
+            selectedAudioTrackId = selectedAudioTrackId,
             availableSubtitles = availableSubtitles,
             selectedSubtitleId = selectedSubtitleId,
             subtitlesDisabled = subtitlesDisabled,
-            resizeMode = resizeMode,
             currentServerName = currentServerName,
-            actualResolution = actualResolution,
+            trackMetadata = trackMetadata,
+            engineState = engineState,
+            voutCount = voutCount,
+            usingSoftwareDecoder = usingSoftwareDecoder,
             onSpeedSelected = { speed ->
                 playbackSpeed = speed
                 playerManager.setPlaybackSpeed(speed)
             },
-            onQualitySelected = { quality ->
-                playerManager.setVideoQuality(quality)
+            onAspectRatioSelected = { ratio ->
+                playerManager.setAspectRatio(ratio)
+                aspectToastLabel = PlayerDeviceControlHelper.aspectRatioLabel(ratio)
+                aspectToastTrigger++
+            },
+            onAudioTrackSelected = { audioId ->
+                playerManager.selectAudioTrack(audioId)
                 showSettingsDialog = false
             },
             onSubtitleSelected = { trackId ->
                 playerManager.selectSubtitle(trackId)
                 showSettingsDialog = false
-            },
-            onAspectRatioSelected = { mode ->
-                resizeMode = mode
-                aspectToastLabel = PlayerDeviceControlHelper.resizeModeLabel(mode)
-                aspectToastTrigger++
             },
             onDismissRequest = { showSettingsDialog = false }
         )

@@ -153,8 +153,9 @@ abstract class BaseAnimestreamScraper(
                 "https://cloudflare-dns.com/dns-query?name=$hostname&type=A" to "application/dns-json"
             )
             for ((endpoint, accept) in resolvers) {
+                var conn: java.net.HttpURLConnection? = null
                 try {
-                    val conn = java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection
+                    conn = java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection
                     conn.requestMethod = "GET"
                     conn.setRequestProperty("Accept", accept)
                     conn.connectTimeout = 2500
@@ -173,6 +174,8 @@ abstract class BaseAnimestreamScraper(
                     }
                 } catch (e: Exception) {
                     Log.d(DNS_TAG, "DoH lookup skipped for $hostname: ${e.message}")
+                } finally {
+                    conn?.disconnect()
                 }
             }
 
@@ -394,7 +397,7 @@ abstract class BaseAnimestreamScraper(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d(tag, "Fast path failed on $currentBaseNormalized$path: ${e.message}")
+            Log.d(tag, "Fast path failed on ${redactForLog("$currentBaseNormalized$path")}: ${e.message}")
         }
 
         // 2. Parallel race across remaining configured domains
@@ -441,13 +444,13 @@ abstract class BaseAnimestreamScraper(
 
             if (raceWinner != null) {
                 baseUrl = raceWinner.first
-                Log.d(tag, "Parallel fetch succeeded on $baseUrl for $path")
+                Log.d(tag, "Parallel fetch succeeded on $baseUrl for ${redactForLog(path)}")
                 return@withContext raceWinner.second
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.d(tag, "Parallel fetch failed for $path: ${e.message}")
+            Log.d(tag, "Parallel fetch failed for ${redactForLog(path)}: ${e.message}")
         }
 
         // 3. Optional WebView fallback for Cloudflare-protected mirrors (skipped for background schedule fetches)
@@ -528,6 +531,12 @@ abstract class BaseAnimestreamScraper(
                         }
 
                         try {
+                            if (!url.startsWith("https://", ignoreCase = true) &&
+                                !url.startsWith("http://", ignoreCase = true)
+                            ) {
+                                finishWith(null, destroyNow = true)
+                                return@suspendCancellableCoroutine
+                            }
                             val created = WebView(context.applicationContext)
                             webView = created
                             created.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
@@ -537,6 +546,14 @@ abstract class BaseAnimestreamScraper(
                                 blockNetworkImage = true
                                 useWideViewPort = true
                                 loadWithOverviewMode = true
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                @Suppress("DEPRECATION")
+                                allowFileAccessFromFileURLs = false
+                                @Suppress("DEPRECATION")
+                                allowUniversalAccessFromFileURLs = false
+                                javaScriptCanOpenWindowsAutomatically = false
+                                mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 userAgentString = CHROME_USER_AGENT
                             }
 
@@ -547,6 +564,16 @@ abstract class BaseAnimestreamScraper(
                             }
 
                             created.webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val target = request?.url?.toString().orEmpty()
+                                    val allowed = target.startsWith("https://", ignoreCase = true) ||
+                                        target.startsWith("http://", ignoreCase = true)
+                                    return !allowed
+                                }
+
                                 override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
                                     val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) detail?.didCrash() else null
                                     Log.w(tag, "WebView render process gone during fallback (didCrash=$didCrash)")
