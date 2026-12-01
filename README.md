@@ -1,79 +1,105 @@
-# Vibestream — Anime & Donghua Streaming App (Android / Kotlin Compose)
+# Vibestream — Anime & Donghua untuk Android
 
-Aplikasi streaming Anime & Donghua berbasis Kotlin dan Jetpack Compose dengan tema Material 3 **Editorial Midnight Cinema**, menggunakan **VideoLAN LibVLC** untuk pemutaran media direct dan **WebView Sandbox** untuk halaman iframe/embed provider.
+Aplikasi Android berbasis Kotlin dan Jetpack Compose untuk menjelajah anime/donghua, menyimpan daftar tontonan, dan memutar video dari sumber yang tersedia. Antarmuka menggunakan Material 3 dengan tema **Editorial Midnight Cinema**.
 
----
+> **Status penting:** README ini mendokumentasikan kondisi dan batasan proyek. Perubahan pada README **tidak memperbaiki bug, loop pemuatan, waktu tunggu, kompatibilitas hoster, atau ukuran APK**. Ketersediaan sumber eksternal dapat berubah sewaktu-waktu dan aplikasi tidak menjamin setiap episode atau server dapat diputar.
 
-## Arsitektur Utama
+## Fitur dan komponen
 
-- **UI & Navigasi:** Jetpack Compose + Material 3 (`VlcVideoPlayer`, `VlcPlayerStage`, `HomeScreen` berbasis `LazyColumn`, `EpisodeScreen`, `DetailScreen`, `ScheduleScreen`, `CatalogScreen`, `SearchScreen`, `LibraryScreen`, `ProfileScreen`) dengan dukungan edge-to-edge `WindowInsets`.
-- **Direct Media Engine (LibVLC):**
-  - Dependency resmi `org.videolan.android:libvlc-all:3.6.3` (lisensi LGPL-2.1; ABI yang dibundel: `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`).
-  - `PlayerManager` mengelola satu instance `LibVLC` + `MediaPlayer` + `VLCVideoLayout` (mode `TextureView` untuk stabilitas overlay Compose & transisi fullscreen portrait/landscape).
-  - Event diagnostik aktual (`Opening`, `Buffering`, `Playing`, `Paused`, `Stopped`, `EndReached`, `Vout`, `ESAdded/Deleted/Selected`, `TimeChanged`, `LengthChanged`, `EncounteredError`) mendeteksi kasus *black screen* (`vout == 0` atau *audio-only*), memulihkan posisi tontonan antar episode/lifecycle, dan mendukung retry ke decoder software tanpa menumpuk instance player.
-- **Header Isolation & Local Stream Proxy:**
-  - `LocalStreamProxy` (HTTP loopback `127.0.0.1` dengan token sesi per-jalankan, validasi host anti-SSRF, forwarding `Range`, serta penulisan ulang playlist HLS `#EXTM3U` terbatas 2 MB) meneruskan `Referer`, `Origin`, `User-Agent`, dan `Cookie`/`Authorization` (khusus host origin yang diizinkan di `RequestPolicy`) ke LibVLC tanpa membocorkan kredensial ke CDN pihak ketiga.
-- **WebView Fallback (Embed Only):**
-  - `WebPlayerView` + `WebPlayerSandboxPolicy` hanya dipakai untuk URL iframe/embed non-direct atau fallback manual/error. Skema non-`http(s)` dan domain iklan/popup diblokir.
-- **Persistence & Caching:**
-  - `Room` (`AppDatabase` versi 2 dengan migrasi eksplisit `MIGRATION_1_2` dan indeks `timestamp`) + `SavedAnimeDao` untuk bookmark & riwayat tontonan.
-  - `LocalPreferencesRepository` untuk profil lokal, preferensi pemutaran, riwayat pencarian, dan resume progress episode.
-  - `TtlMemoryCache` dengan singleflight deduplication untuk scraper & jadwal rilis.
+- **UI:** Kotlin, Jetpack Compose, Material 3, layar Home, Detail, Episode, Schedule, Catalog, Search, My List, dan Profile.
+- **Data lokal:** Room untuk data tersimpan/riwayat dan repository preferensi pemutaran.
+- **Sumber anime:** scraper untuk Samehadaku, Anichin, Donghub, serta metadata MAL/Jikan.
+- **Pencarian stream:** resolver dan extractor hoster untuk menemukan kandidat video; validasi dan pemeringkatan kandidat dilakukan sebelum pemutaran.
+- **Pemutaran:** LibVLC untuk media direct; WebView tersedia sebagai fallback untuk halaman embed yang didukung.
+- **Cache:** cache TTL dengan deduplikasi request yang sedang berjalan.
 
----
-
-## Struktur Direktori
+## Struktur proyek
 
 ```text
 app/src/main/java/com/example/
 ├── MainActivity.kt
 ├── data/
-│   ├── AppDatabase.kt / SavedAnime.kt / HistoryAnime.kt / SavedAnimeDao.kt
-│   ├── BaseAnimestreamScraper.kt / SamehadakuScraper.kt / AnichinScraper.kt / DonghubScraper.kt / MalScraper.kt
+│   ├── AnimeRepository.kt / ScheduleRepository.kt
+│   ├── SavedAnimeRepository.kt / PlaybackPreferencesRepository.kt
+│   ├── AppDatabase.kt / SavedAnimeDao.kt
+│   ├── *Scraper.kt
 │   ├── cache/TtlMemoryCache.kt
 │   └── stream/
-│       ├── StreamResolver.kt / StreamValidator.kt / HeadlessStreamExtractor.kt / ResolvedStream.kt
-│       ├── detector/ (ProtocolDetector, ContainerSniffer)
-│       ├── extractor/ (HosterExtractor, BloggerExtractor, PackedHosterExtractor, GenericHtmlMediaExtractor, Registry)
-│       ├── model/ (StreamCandidate, RequestPolicy, SubtitleTrack, StreamProtocol, ContainerFormat)
-│       └── ranking/CandidateRanker.kt
+│       ├── StreamResolver.kt / StreamValidator.kt / HeadlessStreamExtractor.kt
+│       ├── detector/          # Deteksi protokol dan container
+│       ├── extractor/         # Plugin extractor hoster
+│       ├── model/             # Kandidat dan kebijakan request
+│       └── ranking/           # Pemeringkatan kandidat
 ├── playback/
-│   ├── PlaybackController.kt
-│   ├── PlayerTrackHelper.kt
-│   ├── PlayerDeviceControlHelper.kt
-│   ├── proxy/LocalStreamProxy.kt
-│   └── router/PlaybackRouter.kt
+│   ├── PlaybackController.kt / VlcBackend.kt
+│   ├── router/PlaybackRouter.kt
+│   └── proxy/LocalStreamProxy.kt
 └── ui/
-    ├── AnimeViewModel.kt
-    ├── PlayerManager.kt
-    ├── VlcVideoPlayer.kt
-    ├── PlaybackSession.kt / PlaybackErrorClassifier.kt
-    ├── player/ (WebPlayerView, controls/VlcPlayerStage, PlayerControlsOverlay, PlayerSettingsDialog, PlayerStatusOverlays, ...)
-    └── screens/ (HomeScreen, EpisodeScreen, ProfileScreen, ...)
+    ├── AnimeViewModel.kt / PlayerManager.kt / VlcVideoPlayer.kt
+    ├── player/                # WebView, stage, dan kontrol pemutar
+    └── screens/               # Layar aplikasi
 ```
 
----
+## Menyiapkan build
 
-## Pengujian & Build
+### Persyaratan
 
-Semua pengujian CI berjalan offline tanpa emulator atau kredensial eksternal:
+- Android Studio dengan dukungan Android Gradle Plugin yang digunakan proyek.
+- JDK yang kompatibel dengan Gradle wrapper proyek.
+- Android SDK untuk `compileSdk 36`.
+- Perangkat/emulator Android API 24 atau lebih baru untuk menjalankan aplikasi.
+
+### Build dan pemeriksaan
 
 ```bash
-# Jalankan unit test & Robolectric test offline
+# Unit test dan Robolectric
 ./gradlew :app:testDebugUnitTest
 
-# Jalankan Android Lint
+# Android lint
 ./gradlew :app:lintDebug
 
-# Build Debug APK
-./gradlew assembleDebug
+# APK debug
+./gradlew :app:assembleDebug
 ```
 
-> Pengujian scraper live (`ScraperLiveIntegrationTest`) ditandai `@Ignore` agar CI tidak gagal akibat blokir jaringan atau Cloudflare pada domain eksternal.
+APK debug biasanya tersedia di `app/build/outputs/apk/debug/`. Untuk build release, siapkan konfigurasi signing yang valid terlebih dahulu; jangan commit keystore atau password ke repository.
 
----
+## Batasan dan troubleshooting
 
-## Batasan yang Diketahui
+### Pemuatan lama atau berulang
 
-- **Seleksi Resolusi HLS Adaptive pada LibVLC:** Berbeda dengan ExoPlayer `TrackSelectionParameters`, `LibVLC` 3.6.3 `MediaPlayer` Android tidak mengekspos selector resolusi varian HLS secara terpisah di UI player; pilihan kualitas tetap mengikuti negosiasi adaptif LibVLC dan pemilihan server mirror episode.
-- **Ukuran APK:** `libvlc-all` menyertakan native `.so` untuk 4 ABI (`armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`), sehingga ukuran APK universal lebih besar dibanding APK berbasis Media3; gunakan ABI split atau Android App Bundle (`.aab`) untuk rilis Play Store.
+Resolusi stream bergantung pada situs sumber, koneksi internet, redirect, halaman embed, dan hoster pihak ketiga. Situs dapat lambat, sedang tidak tersedia, mengubah format, atau menerapkan proteksi otomatis. Akibatnya, pencarian kandidat dan fallback dapat memerlukan waktu atau gagal. Cache hanya membantu request yang dapat digunakan kembali; cache tidak membuat server eksternal menjadi lebih cepat.
+
+Jika pemuatan berulang atau terlalu lama:
+
+1. Coba jaringan lain dan ulangi episode yang sama.
+2. Pilih server/sumber lain jika tersedia.
+3. Periksa apakah masalah terjadi pada satu episode, satu sumber, atau semua sumber.
+4. Catat tahap terakhir yang terlihat (misalnya mencari server, validasi stream, atau membuka pemutar) dan sertakan log yang sudah disensor saat melaporkan masalah.
+5. Jangan mengulang tap berkali-kali saat request masih berlangsung; hal itu dapat menambah request dan membuat gejala tampak seperti loop.
+
+### Video tidak otomatis ditemukan atau diputar
+
+Pemilihan otomatis hanya dapat bekerja jika sumber menghasilkan URL media/embed yang dikenali dan hoster mengizinkan akses. Tidak semua link dapat diekstrak atau diputar langsung. Beberapa hoster memerlukan halaman embed, header/cookie, atau alur yang tidak kompatibel dengan pemutar native. Gunakan pilihan server atau fallback yang disediakan aplikasi bila ada. Hindari menganggap sebuah URL valid hanya berdasarkan ekstensi; keputusan akhir perlu diuji pada perangkat dan sumber terkait.
+
+### Ukuran APK besar
+
+Dependensi LibVLC membawa pustaka native untuk beberapa ABI, sehingga APK universal dapat berukuran besar. Build debug juga tidak merepresentasikan ukuran distribusi akhir. Untuk mengecilkan unduhan, langkah yang dapat dievaluasi berikutnya adalah menghasilkan APK terpisah per ABI atau Android App Bundle, lalu mengukur ukuran artefak release. Menghapus ABI atau mengganti engine pemutar adalah perubahan build/kode dan **belum dilakukan oleh perubahan dokumentasi ini**.
+
+## Prioritas investigasi teknis
+
+Dokumentasi ini mencatat urutan investigasi yang disarankan; item di bawah bukan klaim bahwa perbaikannya sudah diterapkan:
+
+1. Tambahkan batas waktu per tahap resolver dan tampilkan status/tahap yang sedang berjalan agar pemuatan tidak tampak tanpa akhir.
+2. Pastikan retry/fallback memiliki batas percobaan, jeda, dan pencegahan request ganda untuk satu episode.
+3. Tambahkan diagnostik terstruktur untuk durasi request, jumlah kandidat, alasan kandidat ditolak, dan backend yang dipilih; sensor token, cookie, dan URL bertanda tangan.
+4. Ukur APK release per ABI sebelum mengubah dependency atau backend.
+5. Pertahankan test offline untuk state machine playback dan resolver; uji sumber live secara terpisah karena bergantung pada layanan eksternal.
+
+## Pelaporan bug
+
+Sertakan versi aplikasi/commit, model perangkat dan versi Android, nama sumber/hoster, langkah reproduksi, apakah masalah konsisten, serta tahap pemuatan terakhir. Hapus atau sensor token, cookie, URL bertanda tangan, dan informasi akun dari screenshot maupun log. Jangan menyertakan data pribadi.
+
+## Catatan sumber dan penggunaan
+
+Aplikasi ini mengakses layanan/situs pihak ketiga yang ketersediaan dan ketentuannya dapat berubah. Gunakan aplikasi sesuai hukum dan ketentuan yang berlaku di wilayah Anda. Proyek ini tidak menyatakan afiliasi dengan situs sumber atau pemegang hak cipta.
