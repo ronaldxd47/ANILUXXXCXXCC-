@@ -24,7 +24,8 @@ data class PlaybackPreferences(
     val hardwareAccel: Boolean = true,
     val notifyUpdates: Boolean = false,
     val dataSaver: Boolean = false,
-    val subtitleStyle: String = "Kuning Sinematik"
+    val subtitleStyle: String = "Kuning Sinematik",
+    val graphicsProfile: String = "Performa Tinggi (Hardware)"
 )
 
 data class EpisodeProgress(
@@ -85,7 +86,8 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
             hardwareAccel = prefs.getBoolean("pref_hardware_accel", true),
             notifyUpdates = prefs.getBoolean("pref_notify", false),
             dataSaver = prefs.getBoolean("pref_datasaver", false),
-            subtitleStyle = prefs.getString("pref_subtitle", "Kuning Sinematik") ?: "Kuning Sinematik"
+            subtitleStyle = prefs.getString("pref_subtitle", "Kuning Sinematik") ?: "Kuning Sinematik",
+            graphicsProfile = prefs.getString("pref_graphics_profile", "Performa Tinggi (Hardware)") ?: "Performa Tinggi (Hardware)"
         )
     }
 
@@ -115,6 +117,7 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
             .putBoolean("pref_notify", updated.notifyUpdates)
             .putBoolean("pref_datasaver", updated.dataSaver)
             .putString("pref_subtitle", updated.subtitleStyle)
+            .putString("pref_graphics_profile", updated.graphicsProfile)
             .apply()
     }
 

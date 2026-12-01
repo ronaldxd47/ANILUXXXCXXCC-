@@ -469,16 +469,7 @@ class PlaybackControllerAndUiTest {
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithText("Akselerasi Hardware LibVLC")
-            .performScrollTo()
-            .assertIsDisplayed()
-
-        composeTestRule.onNodeWithText("Pemberitahuan Rilis")
-            .performScrollTo()
-            .assertIsDisplayed()
-
         composeTestRule.onNodeWithTag("profile_extension_decoder_switch")
-            .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
 

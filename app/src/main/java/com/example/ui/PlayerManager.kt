@@ -276,15 +276,6 @@ class PlayerManager private constructor(context: Context) {
         override fun onSurfacesReady() {
             synchronized(this@PlayerManager) {
                 if (pendingPlayWhenAttached && activeStream != null) {
-                    pendingPlayWhenAttached = false
-                    startMediaPlayerAndRestorePosition()
-                }
-            }
-        }
-
-        override fun onSurfacesReady() {
-            synchronized(this@PlayerManager) {
-                if (pendingPlayWhenAttached && activeStream != null) {
                     val activeBackend = backend
                     if (activeBackend != null && activeBackend.areSurfacesReady()) {
                         pendingPlayWhenAttached = false

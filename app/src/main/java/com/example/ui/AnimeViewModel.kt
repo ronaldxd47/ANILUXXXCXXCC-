@@ -434,6 +434,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         preferencesRepository.updatePlaybackPreferences { it.copy(subtitleStyle = style) }
     }
 
+    fun setGraphicsProfile(profile: String) {
+        preferencesRepository.updatePlaybackPreferences {
+            it.copy(
+                graphicsProfile = profile,
+                hardwareAccel = !profile.contains("Software", ignoreCase = true)
+            )
+        }
+    }
+
     fun calculateCacheSize() {
         viewModelScope.launch {
             _cacheSize.value = preferencesRepository.calculateCacheSizeLabel()

@@ -67,6 +67,7 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
     var showServerPickerDialog by remember { mutableStateOf(false) }
     var showQualityPickerDialog by remember { mutableStateOf(false) }
     var showSubtitlePickerDialog by remember { mutableStateOf(false) }
+    var showGraphicsProfilePickerDialog by remember { mutableStateOf(false) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showClearFavoritesDialog by remember { mutableStateOf(false) }
 
@@ -239,6 +240,41 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         }
 
         Spacer(modifier = Modifier.height(24.dp))
+
+        // Section: Grafik & Performa Pemutaran
+        Text(
+            text = "Grafik & Performa Pemutaran",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                SettingNavRow(
+                    title = "Profil Grafik & Decoder",
+                    subtitle = "Pilih profil render hardware, seimbang, atau software",
+                    valueText = playbackPrefs.graphicsProfile,
+                    valueColor = MaterialTheme.colorScheme.primary,
+                    onClick = { showGraphicsProfilePickerDialog = true }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingSwitchRow(
+                    title = "Akselerasi Hardware LibVLC",
+                    subtitle = "Gunakan decoder hardware perangkat (matikan bila layar hitam)",
+                    checked = playbackPrefs.hardwareAccel,
+                    switchTag = "profile_extension_decoder_switch",
+                    onCheckedChange = { viewModel.setHardwareAccel(it) }
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(22.dp))
 
         // Section: Pemutaran Video
         Text(
@@ -638,6 +674,25 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                 showSubtitlePickerDialog = false
             },
             onDismiss = { showSubtitlePickerDialog = false }
+        )
+    }
+
+    // Dialog: Graphics Profile Picker
+    if (showGraphicsProfilePickerDialog) {
+        OptionPickerDialog(
+            title = "Pilih Profil Grafik & Performa",
+            options = listOf(
+                "Performa Tinggi (Hardware)",
+                "Seimbang (Optimized)",
+                "Kompatibilitas Penuh (Software)"
+            ),
+            selectedOption = playbackPrefs.graphicsProfile,
+            onSelect = {
+                viewModel.setGraphicsProfile(it)
+                showGraphicsProfilePickerDialog = false
+                Toast.makeText(context, "Profil grafik diperbarui ke $it", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showGraphicsProfilePickerDialog = false }
         )
     }
 
