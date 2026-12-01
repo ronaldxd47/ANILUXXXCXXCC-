@@ -470,6 +470,7 @@ class PlaybackControllerAndUiTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("profile_extension_decoder_switch")
+            .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
 

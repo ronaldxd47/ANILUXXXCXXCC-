@@ -20,7 +20,6 @@ jobs:
         with:
           java-version: '21'
           distribution: 'temurin'
-          cache: gradle
 
       - name: Setup Keystore
         run: |
@@ -31,7 +30,7 @@ jobs:
           fi
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
@@ -48,7 +47,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Vibestream-Reports
+          name: NIMEKO-Reports
           path: |
             app/build/test-results/testDebugUnitTest/*.xml
             app/build/reports/lint-results-debug.*
@@ -56,5 +55,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Vibestream-App
+          name: NIMEKO-App
           path: app/build/outputs/apk/debug/*.apk

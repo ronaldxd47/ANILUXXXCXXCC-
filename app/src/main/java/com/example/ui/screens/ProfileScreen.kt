@@ -314,14 +314,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     switchTag = "profile_autoplay_switch",
                     onCheckedChange = { viewModel.setAutoPlayNext(it) }
                 )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingSwitchRow(
-                    title = "Akselerasi Hardware LibVLC",
-                    subtitle = "Gunakan decoder hardware perangkat (matikan bila layar hitam)",
-                    checked = playbackPrefs.hardwareAccel,
-                    switchTag = "profile_extension_decoder_switch",
-                    onCheckedChange = { viewModel.setHardwareAccel(it) }
-                )
             }
         }
 
