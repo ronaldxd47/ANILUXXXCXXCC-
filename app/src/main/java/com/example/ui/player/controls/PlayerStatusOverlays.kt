@@ -10,6 +10,10 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -31,6 +35,7 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun ResolvingOverlay(
     stageLabel: String = "Menyiapkan sumber stream...",
+    stageDetail: String = "",
     onSwitchToWeb: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -64,6 +69,15 @@ fun ResolvingOverlay(
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.Center
                 )
+                if (stageDetail.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = stageDetail,
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.labelSmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 if (onSwitchToWeb != null) {
                     Spacer(modifier = Modifier.height(10.dp))
                     TextButton(
@@ -201,12 +215,15 @@ fun VideoOutputWarningBanner(
 fun PlaybackErrorOverlay(
     errorMessage: String,
     canTrySoftwareDecoder: Boolean = false,
+    diagnosticsSummary: String = "",
     onRetry: () -> Unit,
     onRetrySoftwareDecoder: () -> Unit = {},
     onSwitchToWeb: () -> Unit,
     onOpenServerSelector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var showDiagnostics by remember { mutableStateOf(false) }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -248,7 +265,42 @@ fun PlaybackErrorOverlay(
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center
                 )
-                Spacer(modifier = Modifier.height(14.dp))
+                if (diagnosticsSummary.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    TextButton(
+                        onClick = { showDiagnostics = !showDiagnostics },
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("player_error_diagnostics_toggle")
+                    ) {
+                        Text(
+                            text = if (showDiagnostics) "Sembunyikan Diagnostik" else "Detail Diagnostik",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    if (showDiagnostics) {
+                        Surface(
+                            color = ObsidianSurfaceElevated,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ObsidianBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .testTag("player_error_diagnostics_card")
+                        ) {
+                            Text(
+                                text = diagnosticsSummary,
+                                color = TextSecondary,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),

@@ -79,7 +79,8 @@ data class StreamCandidate(
     val validationStatus: ValidationStatus = ValidationStatus.UNCHECKED,
     val validationReason: String = "",
     val isValidated: Boolean = false,
-    val lastStatusCode: Int = 0
+    val lastStatusCode: Int = 0,
+    val probeDurationMs: Long = 0L
 ) {
     val isDeadLink: Boolean
         get() = lastStatusCode == 404 || lastStatusCode == 410 ||

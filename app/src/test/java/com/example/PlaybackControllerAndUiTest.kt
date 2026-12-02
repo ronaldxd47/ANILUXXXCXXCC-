@@ -13,13 +13,17 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AnimeDetail
 import com.example.data.AnimeRepository
+import com.example.data.DownloadGroup
+import com.example.data.DownloadLink
 import com.example.data.EpisodeDetail
 import com.example.data.LocalPreferencesRepository
 import com.example.data.ReleaseNotificationManager
 import com.example.data.ScrapedAnime
+import com.example.data.StreamEmbed
 import com.example.data.UserLibraryRepository
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.StreamMediaType
+import com.example.data.stream.StreamResolver
 import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
@@ -50,6 +54,8 @@ import com.example.ui.player.web.WebPlayerSandboxPolicy
 import com.example.ui.player.web.WebPlayerTopBar
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ProfileScreen
+import com.example.ui.screens.UnifiedDownloadDialog
+import com.example.ui.screens.UnifiedDownloadSection
 import com.example.ui.theme.MyApplicationTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -965,5 +971,125 @@ class PlaybackControllerAndUiTest {
             scope.cancel()
             playerManager.releasePlayer()
         }
+    }
+
+    @Test
+    fun `test PlaybackController startAutoBestStream selects fastest server and promotes backup on failure`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val playerManager = PlayerManager.getInstance(app)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        try {
+            val server1 = StreamEmbed("Server 1", "https://embed1.example/v/1")
+            val server2 = StreamEmbed("Server 2", "https://embed2.example/v/2")
+            val fastCand = StreamCandidate(
+                url = "https://fast-cdn.example/master.m3u8",
+                protocol = StreamProtocol.HLS,
+                isDirectVideo = true,
+                validationStatus = com.example.data.stream.model.ValidationStatus.IDENTIFIED,
+                isValidated = true,
+                providerName = "Server 2",
+                probeDurationMs = 80L
+            )
+            val backupCand = StreamCandidate(
+                url = "https://backup-cdn.example/video.mp4",
+                protocol = StreamProtocol.PROGRESSIVE,
+                isDirectVideo = true,
+                validationStatus = com.example.data.stream.model.ValidationStatus.IDENTIFIED,
+                isValidated = true,
+                providerName = "Server 1",
+                probeDurationMs = 240L
+            )
+
+            val controller = PlaybackController(
+                context = app,
+                playerManager = playerManager,
+                scope = scope,
+                candidatesResolver = { _, url, _ ->
+                    if (url == server1.iframeUrl) listOf(backupCand) else listOf(fastCand)
+                },
+                multiServerResolver = { _, embeds, _, _, _ ->
+                    StreamResolver.MultiServerResolutionResult(
+                        selectedEmbed = server2,
+                        rankedCandidates = listOf(fastCand),
+                        orderedAlternativeEmbeds = listOf(server1),
+                        serverSummaries = listOf(
+                            StreamResolver.ServerProbeSummary("Server 2", server2.iframeUrl, fastCand, 80L, listOf(fastCand)),
+                            StreamResolver.ServerProbeSummary("Server 1", server1.iframeUrl, backupCand, 240L, listOf(backupCand))
+                        )
+                    )
+                }
+            )
+
+            controller.startAutoBestStream(
+                embeds = listOf(server1, server2),
+                preferredServer = "Auto (Tercepat & Terbaik)"
+            )
+            assertEquals("Server 2", controller.state.value.currentServerName)
+            assertEquals(80L, controller.state.value.serverLatencyMs["Server 2"])
+            assertEquals("https://fast-cdn.example/master.m3u8", controller.state.value.resolvedStream?.url)
+
+            // Simulasikan Server 2 error di LibVLC -> controller otomatis failover ke Server 1
+            controller.handlePlayerFailure(
+                PlayerFailure(PlayerFailureKind.MALFORMED_OR_UNSUPPORTED, "Unsupported format"),
+                currentPositionMs = 0L
+            )
+            assertEquals("Server 1", controller.state.value.currentServerName)
+            assertEquals("https://backup-cdn.example/video.mp4", controller.state.value.resolvedStream?.url)
+        } finally {
+            scope.cancel()
+            playerManager.releasePlayer()
+        }
+    }
+
+    @Test
+    fun `test UnifiedDownloadSection and UnifiedDownloadDialog consolidate downloads with resolution picker`() {
+        val downloads = listOf(
+            DownloadGroup(
+                resolution = "480p",
+                format = "MP4",
+                links = listOf(DownloadLink("Pixeldrain", "https://pixeldrain.com/u/ep1_480"))
+            ),
+            DownloadGroup(
+                resolution = "1080p",
+                format = "MKV",
+                links = listOf(DownloadLink("Krakenfiles", "https://krakenfiles.com/view/ep1_1080/file.html"))
+            )
+        )
+
+        composeTestRule.setContent {
+            val showDialog = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+            MyApplicationTheme {
+                UnifiedDownloadSection(
+                    sourceDisplayName = "Samehadaku",
+                    downloads = downloads,
+                    onOpenDownloadDialog = { showDialog.value = true }
+                )
+                if (showDialog.value) {
+                    UnifiedDownloadDialog(
+                        downloads = downloads,
+                        preferredQuality = "Auto",
+                        onDismiss = { showDialog.value = false }
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("episode_download_unified_btn")
+            .assertIsDisplayed()
+            .performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("episode_download_dialog").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Mau resolusi berapa?").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Pixeldrain").assertIsDisplayed()
+
+        // Pilih resolusi ke-2 (1080p)
+        composeTestRule.onNodeWithTag("download_res_option_1").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Krakenfiles").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("download_mirror_copy_0").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("download_mirror_open_0").assertIsDisplayed()
     }
 }

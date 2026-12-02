@@ -1,12 +1,14 @@
 package com.example.data.stream.extractor
 
 import android.net.Uri
+import android.util.Base64
 import com.example.data.stream.detector.ProtocolDetector
 import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.SubtitleTrack
 import org.jsoup.Jsoup
 import java.net.URI
+import java.util.Locale
 import java.util.regex.Pattern
 
 /**
@@ -33,15 +35,29 @@ object ExtractorUtils {
     )
 
     fun isAdOrTrackingUrl(url: String): Boolean {
-        val lower = url.lowercase()
+        val lower = url.lowercase(Locale.US)
         return AD_DOMAINS.any { lower.contains(it) }
     }
 
+    fun unescapeUrl(raw: String): String {
+        return raw.trim()
+            .replace("\\u0026", "&")
+            .replace("\\u002F", "/", ignoreCase = true)
+            .replace("\\u003D", "=", ignoreCase = true)
+            .replace("\\u003F", "?", ignoreCase = true)
+            .replace("\\u0025", "%", ignoreCase = true)
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+    }
+
     fun resolveAbsoluteUrl(baseUrl: String, candidate: String): String {
-        val clean = candidate.trim().replace("\\/", "/")
+        val clean = unescapeUrl(candidate)
         if (clean.isEmpty()) return ""
         if (clean.startsWith("//")) return "https:$clean"
-        if (clean.startsWith("http://") || clean.startsWith("https://")) return clean
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            return clean
+        }
 
         return try {
             URI(baseUrl).resolve(clean).toString()
@@ -56,33 +72,64 @@ object ExtractorUtils {
         }
     }
 
-    fun unpackPackedJs(html: String): String {
-        val packedPattern = Pattern.compile(
-            "eval\\(function\\(p,a,c,k,e,d\\).*?\\}\\('(.*?)'\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*'([^']+)'\\.split\\('\\|'\\)",
-            Pattern.DOTALL
-        )
-        val matcher = packedPattern.matcher(html)
-        val results = StringBuilder()
-
-        while (matcher.find()) {
-            try {
-                val p = matcher.group(1) ?: continue
-                val a = matcher.group(2)?.toIntOrNull() ?: 62
-                val k = matcher.group(4)?.split("|") ?: continue
-
-                var unpacked = p
-                for (i in (k.size - 1) downTo 0) {
-                    val word = k[i]
-                    if (word.isNotEmpty()) {
-                        val token = toRadix(i, a)
-                        unpacked = unpacked.replace(Regex("\\b$token\\b"), word)
-                    }
+    /**
+     * Mendekode pemanggilan `atob("...")` yang sering dipakai embed Indonesia (Samehadaku / Wibufile / Ondesu).
+     */
+    fun decodeBase64AtObCalls(html: String): String {
+        val atobRegex = Regex("""atob\s*\(\s*["']([A-Za-z0-9+/=_-]{12,})["']\s*\)""")
+        val sb = StringBuilder()
+        atobRegex.findAll(html).forEach { match ->
+            val encoded = match.groupValues[1]
+            runCatching {
+                val decoded = String(Base64.decode(encoded, Base64.DEFAULT), Charsets.UTF_8)
+                if (decoded.contains("http") || decoded.contains(".m3u8") || decoded.contains(".mp4") || decoded.contains("<")) {
+                    sb.append(decoded).append('\n')
                 }
-                results.append(unpacked).append("\n")
-            } catch (_: Exception) {
             }
         }
-        return results.toString()
+        return sb.toString()
+    }
+
+    fun unpackPackedJs(html: String): String {
+        val packedPattern = Pattern.compile(
+            "eval\\(function\\(p,a,c,k,e,d\\).*?\\}\\('((?:[^'\\\\]|\\\\.)*)'\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*'([^']+)'\\.split\\('\\|'\\)",
+            Pattern.DOTALL
+        )
+
+        fun unpackSinglePass(source: String): String {
+            val matcher = packedPattern.matcher(source)
+            val results = StringBuilder()
+            while (matcher.find()) {
+                try {
+                    val rawP = matcher.group(1) ?: continue
+                    val p = rawP.replace("\\'", "'").replace("\\\\", "\\")
+                    val a = matcher.group(2)?.toIntOrNull() ?: 62
+                    val k = matcher.group(4)?.split("|") ?: continue
+
+                    var unpacked = p
+                    for (i in (k.size - 1) downTo 0) {
+                        val word = k[i]
+                        if (word.isNotEmpty()) {
+                            val token = toRadix(i, a)
+                            unpacked = unpacked.replace(Regex("\\b$token\\b"), Regex.escapeReplacement(word))
+                        }
+                    }
+                    results.append(unpacked).append("\n")
+                } catch (_: Exception) {
+                }
+            }
+            return results.toString()
+        }
+
+        val collected = StringBuilder()
+        var current = html
+        repeat(3) {
+            val pass = unpackSinglePass(current)
+            if (pass.isBlank()) return@repeat
+            collected.append(pass).append('\n')
+            current = pass
+        }
+        return collected.toString()
     }
 
     /**
@@ -97,11 +144,11 @@ object ExtractorUtils {
             val doc = Jsoup.parse(html, baseUrl)
             doc.select("track[src]").forEach { el ->
                 val rawSrc = el.attr("src").trim()
-                val kind = el.attr("kind").lowercase()
+                val kind = el.attr("kind").lowercase(Locale.US)
                 if (rawSrc.isNotEmpty() && (kind.isEmpty() || kind == "subtitles" || kind == "captions")) {
                     val fullUrl = resolveAbsoluteUrl(baseUrl, rawSrc)
                     if (fullUrl.startsWith("http")) {
-                        val label = el.attr("label").ifBlank { el.attr("srclang").uppercase().ifBlank { "Subtitle" } }
+                        val label = el.attr("label").ifBlank { el.attr("srclang").uppercase(Locale.US).ifBlank { "Subtitle" } }
                         val lang = el.attr("srclang").ifBlank { guessLangCode(label) }
                         found[fullUrl] = SubtitleTrack(
                             url = fullUrl,
@@ -142,7 +189,7 @@ object ExtractorUtils {
     }
 
     fun inferSubtitleMime(url: String): String {
-        val lower = url.lowercase()
+        val lower = url.lowercase(Locale.US)
         return when {
             lower.contains(".vtt") -> "text/vtt"
             lower.contains(".srt") -> "application/x-subrip"
@@ -152,7 +199,7 @@ object ExtractorUtils {
     }
 
     private fun guessLangCode(text: String): String {
-        val lower = text.lowercase()
+        val lower = text.lowercase(Locale.US)
         return when {
             lower.contains("indo") || lower.contains("_id") || lower.contains("-id") || lower == "id" -> "id"
             lower.contains("eng") || lower.contains("_en") || lower.contains("-en") || lower == "en" -> "en"
@@ -169,11 +216,24 @@ object ExtractorUtils {
         mimeHint: String = ""
     ): StreamCandidate {
         val protocol = ProtocolDetector.detect(url, mimeHint, "")
+        val lowerMediaUrl = url.lowercase(Locale.US)
+        val effectivePolicy = if (lowerMediaUrl.contains("googlevideo.com")) {
+            requestPolicy
+        } else {
+            val currentRef = requestPolicy.referer.orEmpty()
+            val pageHost = RequestPolicy.extractHost(pageUrl).orEmpty()
+            val refHost = RequestPolicy.extractHost(currentRef).orEmpty()
+            if (currentRef.isBlank() || (pageHost.isNotEmpty() && refHost != pageHost)) {
+                requestPolicy.copy(referer = pageUrl)
+            } else {
+                requestPolicy
+            }
+        }
         return StreamCandidate(
             url = url,
             protocol = protocol,
             mimeType = mimeHint.ifEmpty { null },
-            requestPolicy = requestPolicy,
+            requestPolicy = effectivePolicy,
             subtitles = subtitles,
             isDirectVideo = true,
             providerName = serverName,

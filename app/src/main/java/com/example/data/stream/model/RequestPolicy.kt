@@ -4,31 +4,81 @@ import java.net.URI
 import java.security.MessageDigest
 
 /**
- * Kebijakan header jaringan granular per tahap request (manifest, media segment, encryption key, dan subtitle).
- * Menyediakan isolasi credential per origin, pemilihan header per jenis resource, serta sanitasi logging.
+ * Tahap permintaan HTTP dalam pipeline resolusi & pemutaran media.
+ */
+enum class RequestStage {
+    MANIFEST,
+    SEGMENT,
+    KEY,
+    SUBTITLE,
+    IFRAME,
+    API
+}
+
+/**
+ * Kebijakan header jaringan granular per tahap request
+ * (manifest, media segment, encryption key, subtitle, iframe, dan API).
+ * Menyediakan isolasi credential, Origin, dan Referer lintas domain, serta sanitasi logging.
  */
 data class RequestPolicy(
     val manifestHeaders: Map<String, String> = emptyMap(),
     val segmentHeaders: Map<String, String> = emptyMap(),
     val keyHeaders: Map<String, String> = emptyMap(),
     val subtitleHeaders: Map<String, String> = emptyMap(),
+    val iframeHeaders: Map<String, String> = emptyMap(),
+    val apiHeaders: Map<String, String> = emptyMap(),
     val referer: String? = null,
     val origin: String? = null,
     val cookie: String? = null,
     val userAgent: String? = null,
-    val allowedCredentialHosts: Set<String> = emptySet()
+    val allowedCredentialHosts: Set<String> = emptySet(),
+    val allowedRefererHosts: Set<String> = emptySet()
 ) {
     /**
      * Menggabungkan seluruh header default manifest yang aman untuk probe awal atau MediaSource default.
      */
     fun toSafeHeaderMap(): Map<String, String> = buildHeadersFrom(
         stageHeaders = manifestHeaders,
-        includeCredentials = true
+        includeCredentials = true,
+        includeOrigin = true,
+        includeReferer = true
     )
 
     /**
-     * Memilih header yang tepat berdasarkan target URL & jenis resource (manifest, segment, key, subtitle)
-     * sekaligus membatasi header sensitif (Cookie / Authorization) hanya ke host yang diizinkan.
+     * Memilih header yang tepat berdasarkan target URL & [RequestStage]
+     * sekaligus membatasi header sensitif (Cookie / Authorization / Origin / Referer) lintas domain.
+     */
+    fun headersForStage(
+        targetUrl: String,
+        stage: RequestStage
+    ): Map<String, String> {
+        val stageHeaders = when (stage) {
+            RequestStage.SUBTITLE -> subtitleHeaders
+            RequestStage.KEY -> keyHeaders
+            RequestStage.MANIFEST -> manifestHeaders
+            RequestStage.IFRAME -> iframeHeaders.ifEmpty { manifestHeaders }
+            RequestStage.API -> apiHeaders.ifEmpty { manifestHeaders }
+            RequestStage.SEGMENT -> segmentHeaders
+        }
+        val isSubtitle = stage == RequestStage.SUBTITLE
+        val sameHostOrAllowedCred = isCredentialAllowedForUrl(targetUrl)
+        val allowCredentials = !isSubtitle && sameHostOrAllowedCred
+        val allowOrigin = !isSubtitle && (sameHostOrAllowedCred || isSameOriginAs(origin, targetUrl))
+        val allowReferer = if (isSubtitle) {
+            sameHostOrAllowedCred
+        } else {
+            isRefererAllowedForUrl(targetUrl)
+        }
+        return buildHeadersFrom(
+            stageHeaders = stageHeaders,
+            includeCredentials = allowCredentials,
+            includeOrigin = allowOrigin,
+            includeReferer = allowReferer
+        )
+    }
+
+    /**
+     * Overload kompatibel untuk memfilter header berdasarkan target URL & flags resource.
      */
     fun headersForRequest(
         targetUrl: String,
@@ -36,17 +86,13 @@ data class RequestPolicy(
         isKey: Boolean = false,
         isManifest: Boolean = false
     ): Map<String, String> {
-        val stageHeaders = when {
-            isSubtitle -> subtitleHeaders
-            isKey -> keyHeaders
-            isManifest -> manifestHeaders
-            else -> segmentHeaders
+        val stage = when {
+            isSubtitle -> RequestStage.SUBTITLE
+            isKey -> RequestStage.KEY
+            isManifest -> RequestStage.MANIFEST
+            else -> RequestStage.SEGMENT
         }
-        val allowCredentials = !isSubtitle && isCredentialAllowedForUrl(targetUrl)
-        return buildHeadersFrom(
-            stageHeaders = stageHeaders,
-            includeCredentials = allowCredentials
-        )
+        return headersForStage(targetUrl, stage)
     }
 
     /**
@@ -56,10 +102,19 @@ data class RequestPolicy(
         val targetHost = extractHost(targetUrl) ?: return false
         val allowSet = effectiveAllowedHosts()
         if (allowSet.isEmpty()) return false
-        return allowSet.any { allowed ->
-            targetHost.equals(allowed, ignoreCase = true) ||
-                targetHost.endsWith(".$allowed", ignoreCase = true)
-        }
+        return matchesAnyHost(targetHost, allowSet)
+    }
+
+    /**
+     * Memeriksa apakah target URL diizinkan menerima header Referer dari sesi saat ini.
+     * Bila [allowedRefererHosts] kosong, media request diizinkan membawa referer embed;
+     * bila terisi, referer hanya dikirim ke host yang terdaftar atau host credential yang sah.
+     */
+    fun isRefererAllowedForUrl(targetUrl: String): Boolean {
+        if (allowedRefererHosts.isEmpty()) return true
+        val targetHost = extractHost(targetUrl) ?: return false
+        return matchesAnyHost(targetHost, allowedRefererHosts) ||
+            matchesAnyHost(targetHost, effectiveAllowedHosts())
     }
 
     private fun effectiveAllowedHosts(): Set<String> {
@@ -70,9 +125,41 @@ data class RequestPolicy(
         return derived
     }
 
+    private fun matchesAnyHost(targetHost: String, hosts: Set<String>): Boolean {
+        return hosts.any { allowed ->
+            val clean = allowed.lowercase().trim()
+            clean.isNotEmpty() && (
+                targetHost.equals(clean, ignoreCase = true) ||
+                    targetHost.endsWith(".$clean", ignoreCase = true)
+                )
+        }
+    }
+
+    private fun isSameOriginAs(originUrl: String?, targetUrl: String): Boolean {
+        if (originUrl.isNullOrBlank()) return false
+        return try {
+            val o = URI(originUrl.trim())
+            val t = URI(targetUrl.trim())
+            o.scheme.equals(t.scheme, ignoreCase = true) &&
+                o.host.equals(t.host, ignoreCase = true) &&
+                effectivePort(o) == effectivePort(t)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun effectivePort(uri: URI): Int = when {
+        uri.port > 0 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        uri.scheme.equals("http", ignoreCase = true) -> 80
+        else -> -1
+    }
+
     private fun buildHeadersFrom(
         stageHeaders: Map<String, String>,
-        includeCredentials: Boolean
+        includeCredentials: Boolean,
+        includeOrigin: Boolean,
+        includeReferer: Boolean
     ): Map<String, String> {
         val map = linkedMapOf<String, String>()
         map["Accept"] = "*/*"
@@ -80,12 +167,25 @@ data class RequestPolicy(
         stageHeaders.forEach { (k, v) ->
             if (!isSafeHeaderKey(k)) return@forEach
             if (!includeCredentials && isCredentialHeader(k)) return@forEach
+            if (!includeOrigin && k.equals("Origin", ignoreCase = true)) return@forEach
+            if (!includeReferer && k.equals("Referer", ignoreCase = true)) return@forEach
             if (v.isNotBlank()) map[k] = v
         }
 
-        referer?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("Referer")) map["Referer"] = it }
-        origin?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("Origin")) map["Origin"] = it }
+        if (includeReferer) {
+            referer?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("Referer")) map["Referer"] = it }
+        } else {
+            map.keys.removeAll { it.equals("Referer", ignoreCase = true) }
+        }
+
+        if (includeOrigin) {
+            origin?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("Origin")) map["Origin"] = it }
+        } else {
+            map.keys.removeAll { it.equals("Origin", ignoreCase = true) }
+        }
+
         userAgent?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("User-Agent")) map["User-Agent"] = it }
+
         if (includeCredentials) {
             cookie?.takeIf { it.isNotBlank() }?.let { if (!map.containsKey("Cookie")) map["Cookie"] = it }
         } else {
@@ -105,10 +205,14 @@ data class RequestPolicy(
             append("org=").append(origin.orEmpty()).append(';')
             append("ua=").append(userAgent.orEmpty()).append(';')
             append("ck=").append(cookie.orEmpty()).append(';')
+            append("ach=").append(allowedCredentialHosts.sorted().joinToString(",")).append(';')
+            append("arh=").append(allowedRefererHosts.sorted().joinToString(",")).append(';')
             manifestHeaders.toSortedMap().forEach { (k, v) -> append("m:").append(k).append('=').append(v).append(';') }
             segmentHeaders.toSortedMap().forEach { (k, v) -> append("s:").append(k).append('=').append(v).append(';') }
             keyHeaders.toSortedMap().forEach { (k, v) -> append("k:").append(k).append('=').append(v).append(';') }
             subtitleHeaders.toSortedMap().forEach { (k, v) -> append("sub:").append(k).append('=').append(v).append(';') }
+            iframeHeaders.toSortedMap().forEach { (k, v) -> append("if:").append(k).append('=').append(v).append(';') }
+            apiHeaders.toSortedMap().forEach { (k, v) -> append("api:").append(k).append('=').append(v).append(';') }
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(16)
@@ -146,6 +250,8 @@ data class RequestPolicy(
                 segmentHeaders = headers,
                 keyHeaders = headers,
                 subtitleHeaders = emptyMap(),
+                iframeHeaders = headers,
+                apiHeaders = headers,
                 referer = referer,
                 origin = origin,
                 cookie = cookie,

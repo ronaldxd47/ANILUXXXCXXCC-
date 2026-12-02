@@ -104,8 +104,11 @@ object WebPlayerSandboxPolicy {
     }
 
     /**
-     * Header untuk `hls.js` `xhrSetup`: buang header browser-restricted serta header sensitif
-     * (`Cookie`/`Authorization`) agar credential tidak pernah bocor lintas-origin di JS.
+     * Header untuk `hls.js` `xhrSetup`: buang header browser-restricted (`Referer`, `Origin`, `User-Agent`)
+     * serta header sensitif (`Cookie`/`Authorization`) agar credential tidak pernah bocor lintas-origin di JS.
+     * Catatan keterbatasan WebView: sub-request media di `hls.js` maupun HTML5 `<video>` tunduk pada
+     * batasan XHR/CORS browser dan tidak dapat memaksa header `Referer`/`Origin`/`Cookie` khusus;
+     * stream yang wajib memakai header khusus per-tahap diputar lewat `LocalStreamProxy` -> LibVLC.
      */
     fun sanitizeHlsXhrHeaders(headers: Map<String, String>): Map<String, String> {
         val result = linkedMapOf<String, String>()
@@ -180,7 +183,7 @@ object WebPlayerSandboxPolicy {
                         var customHeaders = $headersJson;
                         var primaryHost = $quotedHost;
                         if (typeof Hls !== 'undefined' && Hls.isSupported()) {
-                            if (window.__vibestreamHls) { try { window.__vibestreamHls.destroy(); } catch(e){} }
+                            if (window.__nimekoHls) { try { window.__nimekoHls.destroy(); } catch(e){} }
                             var hls = new Hls({
                                 xhrSetup: function(xhr, url) {
                                     xhr.withCredentials = false;
@@ -197,7 +200,7 @@ object WebPlayerSandboxPolicy {
                                     }
                                 }
                             });
-                            window.__vibestreamHls = hls;
+                            window.__nimekoHls = hls;
                             hls.loadSource(videoSrc);
                             hls.attachMedia(video);
                             hls.on(Hls.Events.MANIFEST_PARSED, function() {

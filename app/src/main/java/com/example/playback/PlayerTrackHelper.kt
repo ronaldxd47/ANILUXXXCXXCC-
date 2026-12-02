@@ -105,6 +105,18 @@ object PlayerTrackHelper {
         else -> "${height}p"
     }
 
+    fun resolveNetworkCachingMs(
+        dataSaverEnabled: Boolean,
+        graphicsProfile: String = "Seimbang"
+    ): Int {
+        if (dataSaverEnabled) return 2500
+        return when {
+            graphicsProfile.contains("Performa", ignoreCase = true) -> 1200
+            graphicsProfile.contains("Kompatibilitas", ignoreCase = true) -> 2400
+            else -> 1800
+        }
+    }
+
     /**
      * Membangun daftar argumen global untuk instance [org.videolan.libvlc.LibVLC].
      */
@@ -139,12 +151,18 @@ object PlayerTrackHelper {
         stream: ResolvedStream,
         effectivePlaybackUrl: String,
         useHardwareDecoder: Boolean,
-        dataSaverEnabled: Boolean
+        dataSaverEnabled: Boolean,
+        graphicsProfile: String = "Seimbang"
     ): List<String> {
         val options = mutableListOf<String>()
         val targetIsLoopbackProxy = effectivePlaybackUrl.startsWith("http://127.0.0.1:")
 
-        val cachingMs = if (dataSaverEnabled) 2500 else 1500
+        val cachingMs = when {
+            dataSaverEnabled -> 2500
+            graphicsProfile.contains("Performa", ignoreCase = true) -> 1200
+            graphicsProfile.contains("Kompatibilitas", ignoreCase = true) -> 2200
+            else -> 1500
+        }
         options.add(":network-caching=$cachingMs")
         options.add(":http-reconnect")
 
@@ -171,6 +189,19 @@ object PlayerTrackHelper {
         }
         return options
     }
+
+    fun buildMediaOptions(
+        stream: ResolvedStream,
+        effectivePlaybackUrl: String,
+        useHardwareDecoder: Boolean,
+        dataSaverEnabled: Boolean
+    ): List<String> = buildMediaOptions(
+        stream = stream,
+        effectivePlaybackUrl = effectivePlaybackUrl,
+        useHardwareDecoder = useHardwareDecoder,
+        dataSaverEnabled = dataSaverEnabled,
+        graphicsProfile = "Seimbang"
+    )
 
     fun filterSafeExternalSubtitles(subtitles: List<SubtitleTrack>): List<SubtitleTrack> {
         return subtitles.filter { track ->

@@ -84,11 +84,38 @@ class RealLibVlcBackend(
     private var currentMedia: Media? = null
     @Volatile
     private var surfacesReady: Boolean = false
+    @Volatile
+    private var attachedLayoutRef: VLCVideoLayout? = null
+    @Volatile
+    private var suppressingStopDuringPrepare: Boolean = false
+
+    private fun isLayoutSurfaceReady(layout: VLCVideoLayout?): Boolean {
+        if (layout == null || !layout.isAttachedToWindow || layout.width <= 0 || layout.height <= 0) {
+            return false
+        }
+        return findTextureViewAvailable(layout)
+    }
+
+    private fun findTextureViewAvailable(group: android.view.ViewGroup): Boolean {
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child is android.view.TextureView && child.isAvailable) {
+                return true
+            }
+            if (child is android.view.ViewGroup && findTextureViewAvailable(child)) {
+                return true
+            }
+        }
+        return false
+    }
 
     private val voutCallback = object : org.videolan.libvlc.interfaces.IVLCVout.Callback {
         override fun onSurfacesCreated(vlcVout: org.videolan.libvlc.interfaces.IVLCVout) {
             surfacesReady = true
-            runCatching { mediaPlayer.updateVideoSurfaces() }
+            val layout = attachedLayoutRef
+            if (layout != null && layout.width > 0 && layout.height > 0) {
+                runCatching { mediaPlayer.updateVideoSurfaces() }
+            }
             callbacks.onSurfacesReady()
         }
 
@@ -100,11 +127,23 @@ class RealLibVlcBackend(
     init {
         mediaPlayer.setEventListener { event ->
             when (event.type) {
-                MediaPlayer.Event.Opening -> callbacks.onOpening()
+                MediaPlayer.Event.Opening -> {
+                    suppressingStopDuringPrepare = false
+                    callbacks.onOpening()
+                }
                 MediaPlayer.Event.Buffering -> callbacks.onBuffering(event.buffering.toInt().coerceIn(0, 100))
-                MediaPlayer.Event.Playing -> callbacks.onPlaying()
+                MediaPlayer.Event.Playing -> {
+                    suppressingStopDuringPrepare = false
+                    callbacks.onPlaying()
+                }
                 MediaPlayer.Event.Paused -> callbacks.onPaused()
-                MediaPlayer.Event.Stopped -> callbacks.onStopped()
+                MediaPlayer.Event.Stopped -> {
+                    if (suppressingStopDuringPrepare) {
+                        suppressingStopDuringPrepare = false
+                    } else {
+                        callbacks.onStopped()
+                    }
+                }
                 MediaPlayer.Event.EndReached -> callbacks.onEndReached()
                 MediaPlayer.Event.Vout -> callbacks.onVout(event.voutCount)
                 MediaPlayer.Event.ESAdded,
@@ -116,12 +155,24 @@ class RealLibVlcBackend(
                     callbacks.onTimeChanged(pos, len)
                 }
                 MediaPlayer.Event.LengthChanged -> callbacks.onLengthChanged(event.lengthChanged.coerceAtLeast(0L))
-                MediaPlayer.Event.EncounteredError -> callbacks.onEncounteredError()
+                MediaPlayer.Event.EncounteredError -> {
+                    suppressingStopDuringPrepare = false
+                    callbacks.onEncounteredError()
+                }
             }
         }
     }
 
     override fun attachViews(layout: VLCVideoLayout, aspectRatio: PlayerAspectRatio) {
+        if (attachedLayoutRef === layout && areViewsAttached()) {
+            mediaPlayer.setVideoScale(aspectRatio.scaleType)
+            if (!surfacesReady && isLayoutSurfaceReady(layout)) {
+                surfacesReady = true
+                callbacks.onSurfacesReady()
+            }
+            return
+        }
+        attachedLayoutRef = layout
         surfacesReady = false
         runCatching {
             mediaPlayer.vlcVout.removeCallback(voutCallback)
@@ -131,10 +182,15 @@ class RealLibVlcBackend(
         // subtitle tetap dirender LibVLC langsung ke frame video.
         mediaPlayer.attachViews(layout, null, false, true)
         mediaPlayer.setVideoScale(aspectRatio.scaleType)
+        if (isLayoutSurfaceReady(layout)) {
+            surfacesReady = true
+            callbacks.onSurfacesReady()
+        }
     }
 
     override fun detachViews() {
         surfacesReady = false
+        attachedLayoutRef = null
         runCatching { mediaPlayer.vlcVout.removeCallback(voutCallback) }
         runCatching { mediaPlayer.detachViews() }
     }
@@ -142,7 +198,16 @@ class RealLibVlcBackend(
     override fun areViewsAttached(): Boolean =
         runCatching { mediaPlayer.vlcVout.areViewsAttached() }.getOrDefault(false)
 
-    override fun areSurfacesReady(): Boolean = surfacesReady && areViewsAttached()
+    override fun areSurfacesReady(): Boolean {
+        val attached = areViewsAttached()
+        if (!attached) return false
+        if (surfacesReady) return true
+        if (isLayoutSurfaceReady(attachedLayoutRef)) {
+            surfacesReady = true
+            return true
+        }
+        return false
+    }
 
     override fun prepare(
         playbackUrl: String,
@@ -153,7 +218,8 @@ class RealLibVlcBackend(
         playbackSpeed: Float,
         aspectRatio: PlayerAspectRatio
     ) {
-        mediaPlayer.stop()
+        suppressingStopDuringPrepare = true
+        runCatching { mediaPlayer.stop() }
         currentMedia?.let { old ->
             runCatching { old.release() }
             currentMedia = null
@@ -186,9 +252,11 @@ class RealLibVlcBackend(
         if (areViewsAttached()) {
             mediaPlayer.setVideoScale(aspectRatio.scaleType)
         }
+        suppressingStopDuringPrepare = false
     }
 
     override fun play() {
+        suppressingStopDuringPrepare = false
         mediaPlayer.play()
     }
 
@@ -197,6 +265,7 @@ class RealLibVlcBackend(
     }
 
     override fun stop() {
+        suppressingStopDuringPrepare = false
         mediaPlayer.stop()
     }
 

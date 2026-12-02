@@ -93,8 +93,10 @@ object PlaybackErrorClassifier {
 
         // 4. HTTP 429 / 5xx
         if (httpCode == 429 || (httpCode != null && httpCode in 500..599)) {
+            val baseDelay = if (httpCode == 429) 2000L else 1000L
+            val backoffMs = (baseDelay * (1L shl session.nativeAttempts.coerceAtMost(2))).coerceAtMost(4000L)
             return if (session.canRetryNative) {
-                PlaybackAction.RetryNative(delayMs = if (httpCode == 429) 2500L else 1200L)
+                PlaybackAction.RetryNative(delayMs = backoffMs)
             } else if (session.nextCandidate != null) {
                 PlaybackAction.NextCandidate(session.nextCandidate!!, "Server sibuk (HTTP $httpCode), mencoba mirror lain...")
             } else if (session.canFallbackToWeb) {
@@ -128,7 +130,7 @@ object PlaybackErrorClassifier {
             }
         }
 
-        // 7. No Video Output (black screen dengan decoder hardware / surface mismatch) & Decoder Failure
+        // 7. No Video Output (black screen dengan decoder hardware / surface mismatch) & Decoder Failure (maksimal 1x SW fallback)
         if (failure.kind == PlayerFailureKind.NO_VIDEO_OUTPUT || failure.kind == PlayerFailureKind.DECODER_FAILURE) {
             return if (!session.softwareFallbackAttempted && session.canRetryNative) {
                 PlaybackAction.RetryNative(delayMs = 300L, forceSoftwareDecoder = true)
@@ -164,8 +166,9 @@ object PlaybackErrorClassifier {
             causeChain.any { it is SocketTimeoutException || it is UnknownHostException }
         ) {
             val nextCand = session.nextCandidate
-            return if (session.canRetryNative) {
-                PlaybackAction.RetryNative(delayMs = 1500L)
+            val backoffMs = (1200L * (1L shl session.nativeAttempts.coerceAtMost(2))).coerceAtMost(3500L)
+            return if (session.canRetryNative && session.nativeAttempts == 0) {
+                PlaybackAction.RetryNative(delayMs = backoffMs)
             } else if (nextCand != null) {
                 PlaybackAction.NextCandidate(nextCand, "Koneksi lambat atau timeout, mencoba sumber cadangan...")
             } else if (session.canFallbackToWeb) {

@@ -1,6 +1,9 @@
 package com.example.data
 
+import android.util.Log
 import com.example.data.cache.TtlMemoryCache
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -15,24 +18,44 @@ import kotlinx.coroutines.withTimeoutOrNull
 interface ScheduleRepository {
     suspend fun getReleaseSchedule(forceRefresh: Boolean = false): List<ScheduleDay>
     fun invalidateCache()
+    fun getSourceHealthSnapshot(): Map<String, SourceHealthSnapshot> = emptyMap()
 
     companion object {
         operator fun invoke(): ScheduleRepository = MultiSourceScheduleRepository()
     }
 }
 
+internal data class ScheduleSources(
+    val samehadaku: suspend () -> List<ScheduleDay> = { SamehadakuScraper.fetchSchedule() },
+    val anichin: suspend () -> List<ScheduleDay> = { AnichinScraper.fetchSchedule() },
+    val donghub: suspend () -> List<ScheduleDay> = { DonghubScraper.fetchSchedule() },
+    val mal: suspend () -> List<ScheduleDay> = { MalScraper.fetchSchedule() }
+)
+
 /**
  * Implementasi multi-source ScheduleRepository yang menggabungkan jadwal dari
- * Samehadaku, Anichin, Donghive/Donghub, dan MyAnimeList dengan TTL caching 10 menit.
+ * Samehadaku, Anichin, Donghive/Donghub, dan MyAnimeList dengan TTL caching 10 menit
+ * dan isolasi timeout independen per sumber.
  */
-class MultiSourceScheduleRepository : ScheduleRepository {
+class MultiSourceScheduleRepository internal constructor(
+    private val sources: ScheduleSources = ScheduleSources(),
+    private val perSourceTimeoutMs: Long = DEFAULT_PER_SOURCE_TIMEOUT_MS
+) : ScheduleRepository {
+
+    constructor() : this(sources = ScheduleSources(), perSourceTimeoutMs = DEFAULT_PER_SOURCE_TIMEOUT_MS)
 
     companion object {
+        private const val TAG = "ScheduleRepository"
         private const val SCHEDULE_CACHE_KEY = "combined_schedule"
         private const val SCHEDULE_TTL_MS = 10 * 60 * 1000L
+        private const val DEFAULT_PER_SOURCE_TIMEOUT_MS = 9000L
     }
 
     private val cache = TtlMemoryCache<String, List<ScheduleDay>>(defaultTtlMs = SCHEDULE_TTL_MS, maxEntries = 2)
+    private val healthSnapshots = ConcurrentHashMap<String, SourceHealthSnapshot>()
+
+    override fun getSourceHealthSnapshot(): Map<String, SourceHealthSnapshot> =
+        healthSnapshots.toMap()
 
     override suspend fun getReleaseSchedule(forceRefresh: Boolean): List<ScheduleDay> = withContext(Dispatchers.IO) {
         cache.getOrFetch(
@@ -53,23 +76,21 @@ class MultiSourceScheduleRepository : ScheduleRepository {
         val combinedMap = daysList.associateWith { mutableListOf<ScheduleAnime>() }.toMutableMap()
 
         try {
-            withTimeoutOrNull(12000L) {
-                supervisorScope {
-                    val anichinDef = async { safeScheduleSource("Anichin") { AnichinScraper.fetchSchedule() } }
-                    val samehadakuDef = async { safeScheduleSource("Samehadaku") { SamehadakuScraper.fetchSchedule() } }
-                    val donghubDef = async { safeScheduleSource("Donghub") { DonghubScraper.fetchSchedule() } }
-                    val malDef = async { safeScheduleSource("MAL") { MalScraper.fetchSchedule() } }
+            supervisorScope {
+                val anichinDef = async { safeScheduleSource("Anichin") { sources.anichin() } }
+                val samehadakuDef = async { safeScheduleSource("Samehadaku") { sources.samehadaku() } }
+                val donghubDef = async { safeScheduleSource("Donghub") { sources.donghub() } }
+                val malDef = async { safeScheduleSource("MAL") { sources.mal() } }
 
-                    val results = awaitAll(samehadakuDef, anichinDef, donghubDef, malDef)
-                    results.forEach { schedules ->
-                        mergeSchedules(schedules, daysList, combinedMap)
-                    }
+                val results = awaitAll(samehadakuDef, anichinDef, donghubDef, malDef)
+                results.forEach { schedules ->
+                    mergeSchedules(schedules, daysList, combinedMap)
                 }
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            android.util.Log.e("ScheduleRepository", "Error fetching combined schedule: ${e.message}")
+            Log.e(TAG, "Error fetching combined schedule: ${e.message}")
         }
 
         val result = mutableListOf<ScheduleDay>()
@@ -93,12 +114,47 @@ class MultiSourceScheduleRepository : ScheduleRepository {
         source: String,
         crossinline block: suspend () -> List<ScheduleDay>
     ): List<ScheduleDay> {
+        val startNs = System.nanoTime()
         return try {
-            block()
-        } catch (e: kotlinx.coroutines.CancellationException) {
+            val result = withTimeoutOrNull(perSourceTimeoutMs) { block() }
+            val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+            if (result == null) {
+                healthSnapshots[source] = SourceHealthSnapshot(
+                    source = source,
+                    result = SourceFetchResult.Timeout(perSourceTimeoutMs),
+                    durationMs = durationMs
+                )
+                Log.w(TAG, "$source schedule timed out after ${perSourceTimeoutMs}ms (other sources unaffected)")
+                emptyList()
+            } else {
+                val itemCount = result.sumOf { it.animeList.size }
+                val status = if (itemCount == 0) {
+                    SourceFetchResult.Empty()
+                } else {
+                    SourceFetchResult.Success(itemCount, itemCount)
+                }
+                healthSnapshots[source] = SourceHealthSnapshot(
+                    source = source,
+                    result = status,
+                    durationMs = durationMs
+                )
+                result
+            }
+        } catch (e: CancellationException) {
+            healthSnapshots[source] = SourceHealthSnapshot(
+                source = source,
+                result = SourceFetchResult.Cancelled,
+                durationMs = (System.nanoTime() - startNs) / 1_000_000L
+            )
             throw e
         } catch (e: Exception) {
-            android.util.Log.w("ScheduleRepository", "$source schedule failed: ${e.message}")
+            val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+            healthSnapshots[source] = SourceHealthSnapshot(
+                source = source,
+                result = classifySourceException(e),
+                durationMs = durationMs
+            )
+            Log.w(TAG, "$source schedule failed: ${e.message}")
             emptyList()
         }
     }

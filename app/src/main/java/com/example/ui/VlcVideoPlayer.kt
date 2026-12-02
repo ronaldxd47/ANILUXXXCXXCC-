@@ -48,7 +48,14 @@ fun VlcVideoPlayer(
     dataSaver: Boolean = false,
     autoPlayNext: Boolean = true,
     subtitleStyle: String = "Kuning Sinematik",
+    preferredQuality: String = "Auto",
+    graphicsProfile: String = "Seimbang",
+    sourcePageUrl: String? = null,
     chapters: EpisodePlaybackChapters = EpisodePlaybackChapters(),
+    preferredServer: String = "Auto (Tercepat & Terbaik)",
+    manualServerSelectionTick: Long = 0L,
+    autoFastestTriggerTick: Long = 0L,
+    onActiveServerChanged: (serverName: String, iframeUrl: String) -> Unit = { _, _ -> },
     onSaveProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onPlaybackEnded: () -> Unit = {},
     modifier: Modifier = Modifier
@@ -81,12 +88,14 @@ fun VlcVideoPlayer(
     val subtitlesDisabled by playerManager.subtitlesDisabled.collectAsStateWithLifecycle()
     val aspectRatio by playerManager.aspectRatio.collectAsStateWithLifecycle()
 
-    var currentServerName by remember(streamUrl) {
-        val embed = streamEmbeds.find { it.iframeUrl == streamUrl }
-        mutableStateOf(embed?.serverName ?: "Server Default")
+    var currentServerName by remember(sourcePageUrl) {
+        val embed = streamEmbeds.find { it.iframeUrl == streamUrl } ?: streamEmbeds.firstOrNull()
+        mutableStateOf(embed?.serverName ?: "Server 1")
     }
-    var activeStreamUrl by remember(streamUrl) { mutableStateOf(streamUrl) }
-    var episodeResumePositionMs by remember(streamUrl) { mutableLongStateOf(initialPositionMs.coerceAtLeast(0L)) }
+    var activeStreamUrl by remember(sourcePageUrl) {
+        mutableStateOf(streamUrl.ifBlank { streamEmbeds.firstOrNull()?.iframeUrl.orEmpty() })
+    }
+    var episodeResumePositionMs by remember(sourcePageUrl) { mutableLongStateOf(initialPositionMs.coerceAtLeast(0L)) }
 
     var showControls by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
@@ -122,6 +131,7 @@ fun VlcVideoPlayer(
     var batteryLevel by remember { mutableIntStateOf(-1) }
 
     val latestOnSaveProgress by rememberUpdatedState(onSaveProgress)
+    val latestOnActiveServerChanged by rememberUpdatedState(onActiveServerChanged)
     val latestAutoPlayNext by rememberUpdatedState(autoPlayNext)
     val latestHasNextEpisode by rememberUpdatedState(hasNextEpisode)
 
@@ -132,11 +142,12 @@ fun VlcVideoPlayer(
         }.joinToString(" • ")
     }
 
-    LaunchedEffect(hardwareAccel, dataSaver, subtitleStyle) {
+    LaunchedEffect(hardwareAccel, dataSaver, subtitleStyle, graphicsProfile) {
         playerManager.configureOptions(
             hardwareAccel = hardwareAccel,
             dataSaver = dataSaver,
-            subtitleStyle = subtitleStyle
+            subtitleStyle = subtitleStyle,
+            graphicsProfile = graphicsProfile
         )
     }
 
@@ -144,6 +155,10 @@ fun VlcVideoPlayer(
         playerManager.attachLifecycle(lifecycleOwner)
 
         val listener = object : VlcPlaybackListener {
+            override fun onEngineStateChanged(state: com.example.playback.PlaybackEngineState) {
+                controller.onEngineStateChanged(state)
+            }
+
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (!isPlaying) {
                     val (pos, dur) = playerManager.syncPlaybackProgress()
@@ -173,7 +188,10 @@ fun VlcVideoPlayer(
 
         playerManager.initializePlayer(
             listener = listener,
-            hardwareAccel = hardwareAccel
+            hardwareAccel = hardwareAccel,
+            dataSaver = dataSaver,
+            subtitleStyle = subtitleStyle,
+            graphicsProfile = graphicsProfile
         )
 
         onDispose {
@@ -187,12 +205,52 @@ fun VlcVideoPlayer(
         }
     }
 
-    LaunchedEffect(activeStreamUrl, currentServerName) {
-        controller.startStream(
-            embedUrl = activeStreamUrl,
-            serverName = currentServerName,
-            resumePositionMs = episodeResumePositionMs
-        )
+    LaunchedEffect(controllerState.currentServerName, controllerState.activeEmbedUrl) {
+        if (controllerState.activeEmbedUrl.isNotBlank()) {
+            currentServerName = controllerState.currentServerName
+            activeStreamUrl = controllerState.activeEmbedUrl
+            latestOnActiveServerChanged(controllerState.currentServerName, controllerState.activeEmbedUrl)
+        }
+    }
+
+    LaunchedEffect(sourcePageUrl, streamEmbeds, preferredQuality, dataSaver, autoFastestTriggerTick) {
+        if (streamEmbeds.isNotEmpty()) {
+            controller.startAutoBestStream(
+                embeds = streamEmbeds,
+                preferredServer = if (autoFastestTriggerTick > 0L) "Auto" else preferredServer,
+                resumePositionMs = episodeResumePositionMs,
+                sourcePageUrl = sourcePageUrl,
+                preferredQuality = preferredQuality,
+                dataSaver = dataSaver
+            )
+        } else if (streamUrl.isNotBlank()) {
+            controller.startStream(
+                embedUrl = streamUrl,
+                serverName = currentServerName,
+                resumePositionMs = episodeResumePositionMs,
+                sourcePageUrl = sourcePageUrl,
+                preferredQuality = preferredQuality,
+                dataSaver = dataSaver
+            )
+        }
+    }
+
+    LaunchedEffect(manualServerSelectionTick) {
+        if (manualServerSelectionTick > 0L && streamUrl.isNotBlank()) {
+            val matched = streamEmbeds.firstOrNull { it.iframeUrl == streamUrl }
+                ?: StreamEmbed(currentServerName, streamUrl)
+            currentServerName = matched.serverName
+            activeStreamUrl = matched.iframeUrl
+            episodeResumePositionMs = playerPosition.coerceAtLeast(episodeResumePositionMs)
+            controller.startServerWithFailover(
+                selectedEmbed = matched,
+                allEmbeds = streamEmbeds,
+                resumePositionMs = episodeResumePositionMs,
+                sourcePageUrl = sourcePageUrl,
+                preferredQuality = preferredQuality,
+                dataSaver = dataSaver
+            )
+        }
     }
 
     LaunchedEffect(doubleTapAnimTrigger) {
@@ -518,10 +576,32 @@ fun VlcVideoPlayer(
         ServerSelectorDialog(
             streamEmbeds = streamEmbeds,
             currentServerName = currentServerName,
+            controllerState = controllerState,
             onServerSelected = { embed ->
                 episodeResumePositionMs = playerPosition.coerceAtLeast(episodeResumePositionMs)
                 currentServerName = embed.serverName
                 activeStreamUrl = embed.iframeUrl
+                latestOnActiveServerChanged(embed.serverName, embed.iframeUrl)
+                controller.startServerWithFailover(
+                    selectedEmbed = embed,
+                    allEmbeds = streamEmbeds,
+                    resumePositionMs = episodeResumePositionMs,
+                    sourcePageUrl = sourcePageUrl,
+                    preferredQuality = preferredQuality,
+                    dataSaver = dataSaver
+                )
+                showServerSelector = false
+            },
+            onAutoBestRequested = {
+                episodeResumePositionMs = playerPosition.coerceAtLeast(episodeResumePositionMs)
+                controller.startAutoBestStream(
+                    embeds = streamEmbeds,
+                    preferredServer = "Auto",
+                    resumePositionMs = episodeResumePositionMs,
+                    sourcePageUrl = sourcePageUrl,
+                    preferredQuality = preferredQuality,
+                    dataSaver = dataSaver
+                )
                 showServerSelector = false
             },
             onDismissRequest = { showServerSelector = false }

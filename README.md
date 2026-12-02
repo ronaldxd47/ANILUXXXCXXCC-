@@ -1,105 +1,71 @@
-# Vibestream — Anime & Donghua untuk Android
+# NIMEKO — Anime & Donghua Streaming App (Android / Kotlin Compose)
 
-Aplikasi Android berbasis Kotlin dan Jetpack Compose untuk menjelajah anime/donghua, menyimpan daftar tontonan, dan memutar video dari sumber yang tersedia. Antarmuka menggunakan Material 3 dengan tema **Editorial Midnight Cinema**.
+Aplikasi streaming Anime & Donghua berbasis Kotlin dan Jetpack Compose dengan tema Material 3 **Editorial Midnight Cinema**, menggunakan **VideoLAN LibVLC** untuk pemutaran media direct dan **WebView Sandbox** untuk halaman iframe/embed provider.
 
-> **Status penting:** README ini mendokumentasikan kondisi dan batasan proyek. Perubahan pada README **tidak memperbaiki bug, loop pemuatan, waktu tunggu, kompatibilitas hoster, atau ukuran APK**. Ketersediaan sumber eksternal dapat berubah sewaktu-waktu dan aplikasi tidak menjamin setiap episode atau server dapat diputar.
+---
 
-## Fitur dan komponen
+## Arsitektur Utama
 
-- **UI:** Kotlin, Jetpack Compose, Material 3, layar Home, Detail, Episode, Schedule, Catalog, Search, My List, dan Profile.
-- **Data lokal:** Room untuk data tersimpan/riwayat dan repository preferensi pemutaran.
-- **Sumber anime:** scraper untuk Samehadaku, Anichin, Donghub, serta metadata MAL/Jikan.
-- **Pencarian stream:** resolver dan extractor hoster untuk menemukan kandidat video; validasi dan pemeringkatan kandidat dilakukan sebelum pemutaran.
-- **Pemutaran:** LibVLC untuk media direct; WebView tersedia sebagai fallback untuk halaman embed yang didukung.
-- **Cache:** cache TTL dengan deduplikasi request yang sedang berjalan.
+- **UI & Navigasi:** Jetpack Compose + Material 3 (`VlcVideoPlayer`, `VlcPlayerStage`, `HomeScreen` berbasis `LazyColumn`, `EpisodeScreen`, `DetailScreen`, `ScheduleScreen`, `CatalogScreen`, `SearchScreen`, `MyListScreen`, `ProfileScreen`) dengan dukungan edge-to-edge `WindowInsets` dan lifecycle-aware state (`collectAsStateWithLifecycle`).
+- **Stream Resolution & Validation Pipeline:**
+  - `HosterExtractorRegistry` (`BloggerExtractor`, `PackedHosterExtractor`, `GenericHtmlMediaExtractor`, serta unescape JSON `VIDEO_CONFIG` / `admin-ajax.php` & `atob(...)` di `ExtractorUtils`).
+  - `StreamResolver` dengan `ResolutionContext` (pelacakan redirect cycle, batas kedalaman iframe `MAX_IFRAME_DEPTH = 4`, batas baca bodi 3 MB, dan alasan skip terstruktur).
+  - `StreamValidator` memisahkan `StreamProtocol` dan `ContainerFormat`, memeriksa hingga 4 KB media signature di `ContainerSniffer`, menolak respons HTML challenge/Cloudflare, JSON/API, body kosong, HTTP 204, MIME non-media tanpa magic bytes, dan redirect login/error, serta mengisolasi TTL cache monotonic per konteks `RequestPolicy` + `RequestStage` tanpa men-cache HTTP 401/403 secara universal.
+- **Direct Media Engine (LibVLC) & Playback State Machine:**
+  - `PlaybackController` menggunakan state machine eksplisit (`IDLE`, `RESOLVING`, `VALIDATING`, `PREPARING_PLAYER`, `READY`, `BUFFERING`, `RECOVERING`, `FALLBACK_WEB`, `FATAL`), melacak `triedCandidateUrls` (maksimum 1 percobaan per kandidat, 1 re-resolve, 1 retry SW decoder, dan 1 fallback WebView), serta membatalkan pekerjaan lama via generation guard.
+  - Dependency resmi `org.videolan.android:libvlc-all:3.6.3` (lisensi **LGPL-2.1**; ABI yang dibundel: `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`).
+  - `PlayerManager` mengembalikan `PreparedPlaybackResult` bertipe, menghormati pengaturan `graphicsProfile` / `hardwareAccel` / `dataSaver` (`network-caching` adaptif), `subtitleStyle`, dan mendeteksi kasus *black screen* (`vout == 0` atau *audio-only*).
+- **Header Isolation & Local Stream Proxy:**
+  - `LocalStreamProxy` (HTTP loopback `127.0.0.1` dengan token sesi per-jalankan, validasi anti-SSRF pada redirect hop, cookie jar per-host, forwarding `Range`, dan penulisan ulang playlist HLS `#EXTM3U`) menerapkan `RequestPolicy.headersForStage(...)` agar `Cookie`/`Authorization`/`Origin` hanya dikirim ke host asal yang diizinkan.
+- **Persistence, Caching & Keamanan:**
+  - `Room` (`AppDatabase` versi 2 dengan `MIGRATION_1_2`) + `LocalUserLibraryRepository` untuk bookmark & riwayat tontonan.
+  - `LocalPreferencesRepository` untuk profil lokal (`akun@nimeko.local`), preferensi pemutaran, resume progress episode (kunci SHA-256 + migrasi aman key lama), dan pembersihan cache terukur (`CacheClearResult`).
+  - `MultiSourceAnimeRepository` & `MultiSourceScheduleRepository` dengan `TtlMemoryCache` (clock monotonic `System.nanoTime()`), singleflight deduplication, dan isolasi timeout independen per sumber (`SourceFetchResult`).
+  - `android:usesCleartextTraffic="false"` serta aturan backup eksplisit di `backup_rules.xml` & `data_extraction_rules.xml`.
 
-## Struktur proyek
+---
 
-```text
-app/src/main/java/com/example/
-├── MainActivity.kt
-├── data/
-│   ├── AnimeRepository.kt / ScheduleRepository.kt
-│   ├── SavedAnimeRepository.kt / PlaybackPreferencesRepository.kt
-│   ├── AppDatabase.kt / SavedAnimeDao.kt
-│   ├── *Scraper.kt
-│   ├── cache/TtlMemoryCache.kt
-│   └── stream/
-│       ├── StreamResolver.kt / StreamValidator.kt / HeadlessStreamExtractor.kt
-│       ├── detector/          # Deteksi protokol dan container
-│       ├── extractor/         # Plugin extractor hoster
-│       ├── model/             # Kandidat dan kebijakan request
-│       └── ranking/           # Pemeringkatan kandidat
-├── playback/
-│   ├── PlaybackController.kt / VlcBackend.kt
-│   ├── router/PlaybackRouter.kt
-│   └── proxy/LocalStreamProxy.kt
-└── ui/
-    ├── AnimeViewModel.kt / PlayerManager.kt / VlcVideoPlayer.kt
-    ├── player/                # WebView, stage, dan kontrol pemutar
-    └── screens/               # Layar aplikasi
-```
+## Ukuran APK & Catatan Distribusi Native LibVLC
 
-## Menyiapkan build
+- Baseline `app-debug.apk`: **~209 MB** (mayoritas berasal dari 4 ABI native `.so` `libvlc-all`: `x86_64` ~57.8 MB, `arm64-v8a` ~52.1 MB, `x86` ~47.9 MB, `armeabi-v7a` ~39.3 MB).
+- Pembersihan aset duplikat (`img_app_icon_1781148460415.png`, ~591 KB), pemindahan ikon ke `drawable-nodpi`, penonaktifan dependency tak terpakai (`firebase-bom`, `retrofit`, `moshi`, `logging-interceptor`), serta pengaktifan R8 `isMinifyEnabled = true` + `isShrinkResources = true` pada build `release` mengurangi ukuran DEX & resource.
+- Untuk rilis produksi di Google Play, disarankan membangun **Android App Bundle (`.aab`)** agar Play Delivery hanya mengirimkan native `.so` sesuai ABI perangkat (~40–58 MB per perangkat).
 
-### Persyaratan
+### Pemberitahuan Lisensi LibVLC
+Aplikasi ini menggunakan **VideoLAN LibVLC for Android** (`org.videolan.android:libvlc-all:3.6.3`) yang dilisensikan di bawah **GNU Lesser General Public License v2.1 (LGPL-2.1)**.
 
-- Android Studio dengan dukungan Android Gradle Plugin yang digunakan proyek.
-- JDK yang kompatibel dengan Gradle wrapper proyek.
-- Android SDK untuk `compileSdk 36`.
-- Perangkat/emulator Android API 24 atau lebih baru untuk menjalankan aplikasi.
+---
 
-### Build dan pemeriksaan
+## Pengujian & Build
+
+Semua pengujian CI berjalan 100% offline tanpa emulator atau kredensial eksternal:
 
 ```bash
-# Unit test dan Robolectric
-./gradlew :app:testDebugUnitTest
+# Jalankan unit test & Robolectric test offline
+gradle :app:testDebugUnitTest
 
-# Android lint
-./gradlew :app:lintDebug
+# Jalankan Android Lint
+gradle :app:lintDebug
 
-# APK debug
-./gradlew :app:assembleDebug
+# Build Debug APK
+gradle assembleDebug
 ```
 
-APK debug biasanya tersedia di `app/build/outputs/apk/debug/`. Untuk build release, siapkan konfigurasi signing yang valid terlebih dahulu; jangan commit keystore atau password ke repository.
+> Catatan: Pengujian scraper live (`ScraperLiveIntegrationTest`) ditandai `@Ignore` agar CI tetap deterministik tanpa bergantung pada jaringan/Cloudflare domain eksternal.
 
-## Batasan dan troubleshooting
+---
 
-### Pemuatan lama atau berulang
+## Pelaporan Bug (Issue Template)
 
-Resolusi stream bergantung pada situs sumber, koneksi internet, redirect, halaman embed, dan hoster pihak ketiga. Situs dapat lambat, sedang tidak tersedia, mengubah format, atau menerapkan proteksi otomatis. Akibatnya, pencarian kandidat dan fallback dapat memerlukan waktu atau gagal. Cache hanya membantu request yang dapat digunakan kembali; cache tidak membuat server eksternal menjadi lebih cepat.
+Saat melaporkan kendala pemutaran, sertakan:
+1. Model perangkat & versi Android
+2. Judul anime/donghua, nomor episode, dan sumber/server yang dipilih
+3. Pengaturan aktif (`Profil Grafik`, `Akselerasi Hardware`, `Hemat Kuota`)
+4. Ringkasan dari **Detail Diagnostik** di overlay error (jangan bagikan token/cookie mentah)
 
-Jika pemuatan berulang atau terlalu lama:
+---
 
-1. Coba jaringan lain dan ulangi episode yang sama.
-2. Pilih server/sumber lain jika tersedia.
-3. Periksa apakah masalah terjadi pada satu episode, satu sumber, atau semua sumber.
-4. Catat tahap terakhir yang terlihat (misalnya mencari server, validasi stream, atau membuka pemutar) dan sertakan log yang sudah disensor saat melaporkan masalah.
-5. Jangan mengulang tap berkali-kali saat request masih berlangsung; hal itu dapat menambah request dan membuat gejala tampak seperti loop.
+## Batasan yang Diketahui
 
-### Video tidak otomatis ditemukan atau diputar
-
-Pemilihan otomatis hanya dapat bekerja jika sumber menghasilkan URL media/embed yang dikenali dan hoster mengizinkan akses. Tidak semua link dapat diekstrak atau diputar langsung. Beberapa hoster memerlukan halaman embed, header/cookie, atau alur yang tidak kompatibel dengan pemutar native. Gunakan pilihan server atau fallback yang disediakan aplikasi bila ada. Hindari menganggap sebuah URL valid hanya berdasarkan ekstensi; keputusan akhir perlu diuji pada perangkat dan sumber terkait.
-
-### Ukuran APK besar
-
-Dependensi LibVLC membawa pustaka native untuk beberapa ABI, sehingga APK universal dapat berukuran besar. Build debug juga tidak merepresentasikan ukuran distribusi akhir. Untuk mengecilkan unduhan, langkah yang dapat dievaluasi berikutnya adalah menghasilkan APK terpisah per ABI atau Android App Bundle, lalu mengukur ukuran artefak release. Menghapus ABI atau mengganti engine pemutar adalah perubahan build/kode dan **belum dilakukan oleh perubahan dokumentasi ini**.
-
-## Prioritas investigasi teknis
-
-Dokumentasi ini mencatat urutan investigasi yang disarankan; item di bawah bukan klaim bahwa perbaikannya sudah diterapkan:
-
-1. Tambahkan batas waktu per tahap resolver dan tampilkan status/tahap yang sedang berjalan agar pemuatan tidak tampak tanpa akhir.
-2. Pastikan retry/fallback memiliki batas percobaan, jeda, dan pencegahan request ganda untuk satu episode.
-3. Tambahkan diagnostik terstruktur untuk durasi request, jumlah kandidat, alasan kandidat ditolak, dan backend yang dipilih; sensor token, cookie, dan URL bertanda tangan.
-4. Ukur APK release per ABI sebelum mengubah dependency atau backend.
-5. Pertahankan test offline untuk state machine playback dan resolver; uji sumber live secara terpisah karena bergantung pada layanan eksternal.
-
-## Pelaporan bug
-
-Sertakan versi aplikasi/commit, model perangkat dan versi Android, nama sumber/hoster, langkah reproduksi, apakah masalah konsisten, serta tahap pemuatan terakhir. Hapus atau sensor token, cookie, URL bertanda tangan, dan informasi akun dari screenshot maupun log. Jangan menyertakan data pribadi.
-
-## Catatan sumber dan penggunaan
-
-Aplikasi ini mengakses layanan/situs pihak ketiga yang ketersediaan dan ketentuannya dapat berubah. Gunakan aplikasi sesuai hukum dan ketentuan yang berlaku di wilayah Anda. Proyek ini tidak menyatakan afiliasi dengan situs sumber atau pemegang hak cipta.
+- **Seleksi Resolusi HLS Adaptive pada LibVLC:** `LibVLC` 3.6.3 `MediaPlayer` Android melakukan negosiasi bitrate adaptif secara internal dan tidak mengekspos selector varian resolusi `.m3u8` secara terpisah di API track; preferensi kualitas bawaan tetap memengaruhi pemilihan server & kandidat stream terbaik.
+- **Header Khusus pada WebView Fallback:** Saat fallback ke `WebPlayerView`, Chromium WebView & `hls.js` tidak dapat menyuntikkan header arbitrer terproteksi (`Cookie`/`Authorization`) pada setiap sub-request XHR cross-origin seperti `LocalStreamProxy`.

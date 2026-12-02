@@ -10,15 +10,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,7 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -37,8 +37,14 @@ import com.example.data.ReleaseNotificationManager
 import com.example.models.ProfileAvatar
 import com.example.ui.AnimeViewModel
 import com.example.ui.Screen
+import com.example.ui.components.AvatarPickerDialog
+import com.example.ui.components.ConfirmDestructiveDialog
+import com.example.ui.components.EditProfileDialog
+import com.example.ui.components.OptionPickerDialog
+import com.example.ui.components.ProfileStatCard
+import com.example.ui.components.SettingNavRow
+import com.example.ui.components.SettingSwitchRow
 import com.example.ui.theme.AmberGold
-import com.example.ui.theme.JadeVerified
 import com.example.ui.theme.SkyAccent
 
 @Composable
@@ -49,6 +55,7 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
     val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
     val playbackPrefs by viewModel.playbackPreferences.collectAsStateWithLifecycle()
     val cacheSize by viewModel.cacheSize.collectAsStateWithLifecycle()
+    val lastCacheClearResult by viewModel.lastCacheClearResult.collectAsStateWithLifecycle()
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -73,6 +80,17 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
     LaunchedEffect(Unit) {
         viewModel.calculateCacheSize()
+    }
+
+    LaunchedEffect(lastCacheClearResult) {
+        val result = lastCacheClearResult ?: return@LaunchedEffect
+        val message = if (result.failedPaths.isEmpty()) {
+            "Cache dibersihkan (${result.clearedLabel}, ${result.deletedFilesCount} file). Tersisa: ${result.remainingLabel}"
+        } else {
+            "Cache dibersihkan (${result.clearedLabel}), ${result.failedPaths.size} item gagal dihapus. Tersisa: ${result.remainingLabel}"
+        }
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        viewModel.consumeCacheClearResult()
     }
 
     val avatarPresets = remember {
@@ -100,7 +118,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         Spacer(modifier = Modifier.statusBarsPadding())
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -113,7 +130,7 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Preferensi pemutar dan manajemen koleksi",
+                    text = "Preferensi pemutar NIMEKO dan koleksi lokal",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -145,7 +162,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(20.dp))
 
-        // Editorial Profile Card
         Surface(
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -208,7 +224,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Honest Library & Playback Summary Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -241,7 +256,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        // Section: Grafik & Performa Pemutaran
         Text(
             text = "Grafik & Performa Pemutaran",
             style = MaterialTheme.typography.titleMedium,
@@ -258,15 +272,16 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                 SettingNavRow(
                     title = "Profil Grafik & Decoder",
-                    subtitle = "Pilih profil render hardware, seimbang, atau software",
+                    subtitle = "Mengatur decoder hardware/software dan buffer network-caching LibVLC",
                     valueText = playbackPrefs.graphicsProfile,
                     valueColor = MaterialTheme.colorScheme.primary,
+                    rowTag = "profile_graphics_row",
                     onClick = { showGraphicsProfilePickerDialog = true }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
                     title = "Akselerasi Hardware LibVLC",
-                    subtitle = "Gunakan decoder hardware perangkat (matikan bila layar hitam)",
+                    subtitle = "Gunakan decoder hardware perangkat (matikan bila video layar hitam)",
                     checked = playbackPrefs.hardwareAccel,
                     switchTag = "profile_extension_decoder_switch",
                     onCheckedChange = { viewModel.setHardwareAccel(it) }
@@ -276,7 +291,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(22.dp))
 
-        // Section: Pemutaran Video
         Text(
             text = "Preferensi Pemutaran",
             style = MaterialTheme.typography.titleMedium,
@@ -296,14 +310,16 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     subtitle = "Prioritas sumber stream saat membuka episode",
                     valueText = playbackPrefs.preferredServer,
                     valueColor = MaterialTheme.colorScheme.secondary,
+                    rowTag = "profile_server_row",
                     onClick = { showServerPickerDialog = true }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingNavRow(
                     title = "Kualitas Bawaan",
-                    subtitle = "Preferensi resolusi mirror & tautan unduhan",
+                    subtitle = "Target resolusi otomatis untuk pemilihan stream & varian HLS",
                     valueText = playbackPrefs.defaultQuality,
                     valueColor = MaterialTheme.colorScheme.primary,
+                    rowTag = "profile_quality_row",
                     onClick = { showQualityPickerDialog = true }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -319,7 +335,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(22.dp))
 
-        // Section: Tampilan & Jaringan
         Text(
             text = "Tampilan & Jaringan",
             style = MaterialTheme.typography.titleMedium,
@@ -336,15 +351,16 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                 SettingNavRow(
                     title = "Gaya Subtitle",
-                    subtitle = "Preferensi tampilan teks terjemahan",
+                    subtitle = "Warna & kontras subtitle LibVLC saat memutar video",
                     valueText = playbackPrefs.subtitleStyle,
                     valueColor = AmberGold,
+                    rowTag = "profile_subtitle_row",
                     onClick = { showSubtitlePickerDialog = true }
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
                     title = "Mode Hemat Kuota",
-                    subtitle = "Batasi resolusi maksimal 480p pada bitrate hemat",
+                    subtitle = "Prioritaskan stream 480p dengan buffer network hemat data",
                     checked = playbackPrefs.dataSaver,
                     switchTag = "profile_datasaver_switch",
                     onCheckedChange = { viewModel.setDataSaver(it) }
@@ -352,7 +368,7 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingSwitchRow(
                     title = "Pemberitahuan Rilis",
-                    subtitle = "Periksa berkala rilis episode baru dari daftar favorit",
+                    subtitle = "Periksa berkala rilis episode baru dari daftar favorit via JobScheduler",
                     checked = playbackPrefs.notifyUpdates,
                     switchTag = "profile_notify_switch",
                     onCheckedChange = { enable ->
@@ -375,7 +391,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
 
         Spacer(modifier = Modifier.height(22.dp))
 
-        // Section: Penyimpanan & Data
         Text(
             text = "Penyimpanan & Data Lokal",
             style = MaterialTheme.typography.titleMedium,
@@ -406,15 +421,13 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
                     Text(
                         text = "Ukuran tersimpan: $cacheSize",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.testTag("profile_cache_size_label")
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
                 OutlinedButton(
-                    onClick = {
-                        viewModel.clearAppCache()
-                        Toast.makeText(context, "Cache aplikasi berhasil dibersihkan", Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { viewModel.clearAppCache() },
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
@@ -465,9 +478,10 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "Vibestream",
+                text = "NIMEKO",
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("profile_brand_footer")
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
@@ -480,157 +494,48 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         Spacer(modifier = Modifier.height(36.dp))
     }
 
-    // Dialog: Edit Profile
     if (showEditProfileDialog) {
-        var tempName by remember { mutableStateOf(userProfile.name) }
-        var tempTitle by remember { mutableStateOf(userProfile.title) }
-        var tempEmail by remember { mutableStateOf(userProfile.email) }
-
-        AlertDialog(
-            onDismissRequest = { showEditProfileDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Edit Profil", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
-                        value = tempName,
-                        onValueChange = { tempName = it },
-                        label = { Text("Nama Tampilan") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = tempTitle,
-                        onValueChange = { tempTitle = it },
-                        label = { Text("Bio Singkat / Gelar") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = tempEmail,
-                        onValueChange = { tempEmail = it },
-                        label = { Text("Email Lokal") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+        EditProfileDialog(
+            userProfile = userProfile,
+            onSave = { name, title, email ->
+                viewModel.updateProfile(
+                    name = name,
+                    title = title,
+                    email = email,
+                    avatarId = userProfile.avatarId
+                )
+                Toast.makeText(context, "Profil disimpan", Toast.LENGTH_SHORT).show()
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (tempName.trim().isNotEmpty()) {
-                            viewModel.updateProfile(
-                                name = tempName.trim(),
-                                title = tempTitle.trim().ifEmpty { "Kolektor Anime" },
-                                email = tempEmail.trim().ifEmpty { "akun@vibestream.local" },
-                                avatarId = userProfile.avatarId
-                            )
-                            Toast.makeText(context, "Profil disimpan", Toast.LENGTH_SHORT).show()
-                        }
-                        showEditProfileDialog = false
-                    },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text("Simpan")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showEditProfileDialog = false },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text("Batal")
-                }
-            }
+            onDismiss = { showEditProfileDialog = false }
         )
     }
 
-    // Dialog: Avatar Picker
     if (showAvatarPickerDialog) {
-        AlertDialog(
-            onDismissRequest = { showAvatarPickerDialog = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Pilih Warna Avatar", style = MaterialTheme.typography.titleMedium) },
-            text = {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth().height(220.dp)
-                ) {
-                    items(avatarPresets, key = { it.id }) { preset ->
-                        val isSelected = preset.id == userProfile.avatarId
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                                    else MaterialTheme.colorScheme.surfaceContainer
-                                )
-                                .border(
-                                    1.dp,
-                                    if (isSelected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.outline,
-                                    RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    viewModel.updateProfile(
-                                        name = userProfile.name,
-                                        title = preset.title,
-                                        email = userProfile.email,
-                                        avatarId = preset.id
-                                    )
-                                    showAvatarPickerDialog = false
-                                }
-                                .padding(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(Brush.linearGradient(preset.gradient)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Person,
-                                    contentDescription = preset.name,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = preset.name,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                }
+        AvatarPickerDialog(
+            avatarPresets = avatarPresets,
+            selectedAvatarId = userProfile.avatarId,
+            onSelect = { preset ->
+                viewModel.updateProfile(
+                    name = userProfile.name,
+                    title = preset.title,
+                    email = userProfile.email,
+                    avatarId = preset.id
+                )
+                showAvatarPickerDialog = false
             },
-            confirmButton = {
-                TextButton(
-                    onClick = { showAvatarPickerDialog = false },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Text("Tutup")
-                }
-            }
+            onDismiss = { showAvatarPickerDialog = false }
         )
     }
 
-    // Dialog: Preferred Server Picker
     if (showServerPickerDialog) {
         OptionPickerDialog(
             title = "Pilih Server Utama",
             options = listOf(
-                "Auto (Kualitas Tertinggi)",
-                "1080p",
-                "720p",
-                "HD",
-                "Direct MP4"
+                "Auto (Tercepat & Terbaik)",
+                "Server 1",
+                "Server 2",
+                "Server 3",
+                "Server 4"
             ),
             selectedOption = playbackPrefs.preferredServer,
             onSelect = {
@@ -641,7 +546,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         )
     }
 
-    // Dialog: Default Quality Picker
     if (showQualityPickerDialog) {
         OptionPickerDialog(
             title = "Pilih Kualitas Bawaan",
@@ -655,7 +559,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         )
     }
 
-    // Dialog: Subtitle Style Picker
     if (showSubtitlePickerDialog) {
         OptionPickerDialog(
             title = "Pilih Gaya Subtitle",
@@ -669,7 +572,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         )
     }
 
-    // Dialog: Graphics Profile Picker
     if (showGraphicsProfilePickerDialog) {
         OptionPickerDialog(
             title = "Pilih Profil Grafik & Performa",
@@ -688,7 +590,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         )
     }
 
-    // Dialog: Confirm Clear History
     if (showClearHistoryDialog) {
         ConfirmDestructiveDialog(
             title = "Hapus Semua Riwayat?",
@@ -702,7 +603,6 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
         )
     }
 
-    // Dialog: Confirm Clear Favorites
     if (showClearFavoritesDialog) {
         ConfirmDestructiveDialog(
             title = "Hapus Semua Favorit?",
@@ -715,236 +615,4 @@ fun ProfileScreen(viewModel: AnimeViewModel) {
             onDismiss = { showClearFavoritesDialog = false }
         )
     }
-}
-
-@Composable
-private fun ProfileStatCard(
-    label: String,
-    value: String,
-    icon: ImageVector,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = label,
-                    tint = accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = value,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-        }
-    }
-}
-
-@Composable
-private fun SettingNavRow(
-    title: String,
-    subtitle: String,
-    valueText: String,
-    valueColor: Color,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 56.dp)
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Text(
-            text = valueText,
-            style = MaterialTheme.typography.labelLarge,
-            color = valueColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
-private fun SettingSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean = true,
-    switchTag: String? = null,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 56.dp)
-            .padding(vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Switch(
-            checked = checked,
-            enabled = enabled,
-            onCheckedChange = onCheckedChange,
-            modifier = if (switchTag != null) Modifier.testTag(switchTag) else Modifier,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = MaterialTheme.colorScheme.primary
-            )
-        )
-    }
-}
-
-@Composable
-private fun OptionPickerDialog(
-    title: String,
-    options: List<String>,
-    selectedOption: String,
-    onSelect: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                options.forEach { option ->
-                    val selected = option.equals(selectedOption, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (selected) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceContainer
-                            )
-                            .border(
-                                1.dp,
-                                if (selected) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.outline,
-                                RoundedCornerShape(10.dp)
-                            )
-                            .clickable { onSelect(option) }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = option,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
-                        )
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Filled.Check,
-                                contentDescription = "Dipilih",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-            ) {
-                Text("Tutup")
-            }
-        }
-    )
-}
-
-@Composable
-private fun ConfirmDestructiveDialog(
-    title: String,
-    message: String,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
-        text = {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = onConfirm,
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-            ) {
-                Text("Hapus")
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-            ) {
-                Text("Batal")
-            }
-        }
-    )
 }

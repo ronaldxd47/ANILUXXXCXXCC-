@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,12 +14,12 @@ import java.util.Locale
 data class UserProfile(
     val name: String = "Penonton",
     val title: String = "Kolektor Anime",
-    val email: String = "akun@vibestream.local",
+    val email: String = "akun@nimeko.local",
     val avatarId: Int = 0
 )
 
 data class PlaybackPreferences(
-    val preferredServer: String = "Auto (Kualitas Tertinggi)",
+    val preferredServer: String = "Auto (Tercepat & Terbaik)",
     val defaultQuality: String = "Auto",
     val autoPlayNext: Boolean = true,
     val hardwareAccel: Boolean = true,
@@ -35,6 +36,23 @@ data class EpisodeProgress(
     val durationMs: Long,
     val updatedAtMs: Long = System.currentTimeMillis()
 )
+
+data class CacheClearResult(
+    val clearedBytes: Long,
+    val remainingBytes: Long,
+    val remainingLabel: String,
+    val deletedFilesCount: Int,
+    val failedPaths: List<String> = emptyList()
+) {
+    val clearedLabel: String
+        get() = formatCacheBytes(clearedBytes)
+}
+
+internal fun formatCacheBytes(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> "${bytes / 1024L} KB"
+    else -> "${bytes.coerceAtLeast(0L)} B"
+}
 
 interface PreferencesRepository {
     val userProfile: StateFlow<UserProfile>
@@ -53,9 +71,23 @@ interface PreferencesRepository {
 
     suspend fun calculateCacheSizeLabel(): String
     suspend fun clearAppCache(): String
+    suspend fun clearAppCacheDetailed(): CacheClearResult {
+        val label = clearAppCache()
+        return CacheClearResult(
+            clearedBytes = 0L,
+            remainingBytes = 0L,
+            remainingLabel = label,
+            deletedFilesCount = 0
+        )
+    }
 }
 
 class LocalPreferencesRepository(context: Context) : PreferencesRepository {
+
+    companion object {
+        private const val LEGACY_DEFAULT_EMAIL = "akun@vibestream.local"
+        private const val CURRENT_DEFAULT_EMAIL = "akun@nimeko.local"
+    }
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("animestream_prefs", Context.MODE_PRIVATE)
@@ -70,17 +102,30 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
     override val recentSearches: StateFlow<List<String>> = _recentSearches.asStateFlow()
 
     private fun loadProfile(): UserProfile {
+        val rawEmail = prefs.getString("profile_email", CURRENT_DEFAULT_EMAIL) ?: CURRENT_DEFAULT_EMAIL
+        val normalizedEmail = if (rawEmail.equals(LEGACY_DEFAULT_EMAIL, ignoreCase = true)) {
+            prefs.edit().putString("profile_email", CURRENT_DEFAULT_EMAIL).apply()
+            CURRENT_DEFAULT_EMAIL
+        } else {
+            rawEmail
+        }
         return UserProfile(
             name = prefs.getString("profile_name", "Penonton") ?: "Penonton",
             title = prefs.getString("profile_title", "Kolektor Anime") ?: "Kolektor Anime",
-            email = prefs.getString("profile_email", "akun@vibestream.local") ?: "akun@vibestream.local",
+            email = normalizedEmail,
             avatarId = prefs.getInt("profile_avatar_id", 0)
         )
     }
 
     private fun loadPlaybackPreferences(): PlaybackPreferences {
+        val rawServer = prefs.getString("pref_server", "Auto (Tercepat & Terbaik)") ?: "Auto (Tercepat & Terbaik)"
+        val normalizedServer = when {
+            rawServer.startsWith("Auto", ignoreCase = true) -> "Auto (Tercepat & Terbaik)"
+            rawServer.startsWith("Server ", ignoreCase = true) -> rawServer
+            else -> "Auto (Tercepat & Terbaik)"
+        }
         return PlaybackPreferences(
-            preferredServer = prefs.getString("pref_server", "Auto (Kualitas Tertinggi)") ?: "Auto (Kualitas Tertinggi)",
+            preferredServer = normalizedServer,
             defaultQuality = prefs.getString("pref_quality", "Auto") ?: "Auto",
             autoPlayNext = prefs.getBoolean("pref_autoplay", true),
             hardwareAccel = prefs.getBoolean("pref_hardware_accel", true),
@@ -200,38 +245,87 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
     }
 
     override suspend fun calculateCacheSizeLabel(): String = withContext(Dispatchers.IO) {
+        measureTotalCacheBytes()?.let { formatCacheBytes(it) } ?: "Tidak dapat dihitung"
+    }
+
+    override suspend fun clearAppCache(): String = clearAppCacheDetailed().remainingLabel
+
+    override suspend fun clearAppCacheDetailed(): CacheClearResult = withContext(Dispatchers.IO) {
+        val beforeBytes = measureTotalCacheBytes() ?: 0L
+        var deletedCount = 0
+        val failedPaths = mutableListOf<String>()
+
         try {
+            appContext.cacheDir?.let { dir ->
+                val stats = clearDirectoryContents(dir, preserveNames = setOf("WebView"))
+                deletedCount += stats.deletedCount
+                failedPaths.addAll(stats.failedNames)
+            }
+            appContext.externalCacheDir?.let { dir ->
+                val stats = clearDirectoryContents(dir, preserveNames = emptySet())
+                deletedCount += stats.deletedCount
+                failedPaths.addAll(stats.failedNames)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failedPaths.add(e.message ?: "cache_error")
+        }
+
+        val afterBytes = measureTotalCacheBytes()
+        val remainingBytes = afterBytes ?: 0L
+        val remainingLabel = afterBytes?.let { formatCacheBytes(it) } ?: "Tidak dapat dihitung"
+        val clearedBytes = (beforeBytes - remainingBytes).coerceAtLeast(0L)
+
+        CacheClearResult(
+            clearedBytes = clearedBytes,
+            remainingBytes = remainingBytes,
+            remainingLabel = remainingLabel,
+            deletedFilesCount = deletedCount,
+            failedPaths = failedPaths.take(10)
+        )
+    }
+
+    private fun measureTotalCacheBytes(): Long? {
+        return try {
             var totalBytes = 0L
             appContext.cacheDir?.walkTopDown()?.forEach { if (it.isFile) totalBytes += it.length() }
             appContext.externalCacheDir?.walkTopDown()?.forEach { if (it.isFile) totalBytes += it.length() }
-            formatBytes(totalBytes)
+            totalBytes
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
-            "0 KB"
+            null
         }
     }
 
-    override suspend fun clearAppCache(): String = withContext(Dispatchers.IO) {
-        try {
-            appContext.cacheDir?.let { clearDirectoryContents(it, preserveNames = setOf("WebView")) }
-            appContext.externalCacheDir?.let { clearDirectoryContents(it, preserveNames = emptySet()) }
-        } catch (_: Exception) {
-        }
-        calculateCacheSizeLabel()
-    }
+    private data class DirClearStats(val deletedCount: Int, val failedNames: List<String>)
 
-    private fun clearDirectoryContents(dir: File, preserveNames: Set<String>) {
-        val children = dir.listFiles() ?: return
+    private fun clearDirectoryContents(dir: File, preserveNames: Set<String>): DirClearStats {
+        val children = dir.listFiles() ?: return DirClearStats(0, emptyList())
+        var deletedCount = 0
+        val failedNames = mutableListOf<String>()
         for (child in children) {
             if (child.name in preserveNames) continue
             try {
-                if (child.isDirectory) {
-                    child.deleteRecursively()
+                val filesInside = if (child.isDirectory) {
+                    child.walkTopDown().count { it.isFile }
                 } else {
-                    child.delete()
+                    1
                 }
+                val ok = if (child.isDirectory) child.deleteRecursively() else child.delete()
+                if (ok) {
+                    deletedCount += filesInside
+                } else {
+                    failedNames.add(child.name)
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
+                failedNames.add(child.name)
             }
         }
+        return DirClearStats(deletedCount, failedNames)
     }
 
     private fun sha256Key(raw: String): String {
@@ -240,11 +334,5 @@ class LocalPreferencesRepository(context: Context) : PreferencesRepository {
             .digest(canonical.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
             .take(24)
-    }
-
-    private fun formatBytes(bytes: Long): String = when {
-        bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-        bytes >= 1024L -> "${bytes / 1024L} KB"
-        else -> "$bytes B"
     }
 }

@@ -20,10 +20,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import coil.Coil
+import coil.ImageLoader
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import com.example.data.network.NetworkClientProvider
 import com.example.ui.AnimeViewModel
 import com.example.ui.Screen
-import com.example.ui.components.VibestreamNavigationBar
-import com.example.ui.components.VibestreamNavigationRail
+import com.example.ui.components.NimekoNavigationBar
+import com.example.ui.components.NimekoNavigationRail
 import com.example.ui.screens.*
 import com.example.ui.theme.MyApplicationTheme
 import java.io.File
@@ -31,6 +36,24 @@ import java.io.File
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NetworkClientProvider.initialize(applicationContext)
+        Coil.setImageLoader {
+            ImageLoader.Builder(applicationContext)
+                .okHttpClient { NetworkClientProvider.getImageClient(applicationContext) }
+                .memoryCache {
+                    MemoryCache.Builder(applicationContext)
+                        .maxSizePercent(0.25)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(File(cacheDir, "image_cache"))
+                        .maxSizeBytes(50L * 1024L * 1024L)
+                        .build()
+                }
+                .crossfade(true)
+                .build()
+        }
         try {
             val cacheJs = File(cacheDir, "WebView/Default/HTTP Cache/Code Cache/js")
             if (!cacheJs.exists()) cacheJs.mkdirs()
@@ -62,7 +85,7 @@ class MainActivity : ComponentActivity() {
                     Scaffold(
                         bottomBar = {
                             if (!isWideLayout && showNavChrome) {
-                                VibestreamNavigationBar(
+                                NimekoNavigationBar(
                                     activeScreen = activeScreen,
                                     onNavigate = { viewModel.navigateTo(it) }
                                 )
@@ -77,7 +100,7 @@ class MainActivity : ComponentActivity() {
                                 .padding(bottom = innerPadding.calculateBottomPadding())
                         ) {
                             if (isWideLayout && showNavChrome) {
-                                VibestreamNavigationRail(
+                                NimekoNavigationRail(
                                     activeScreen = activeScreen,
                                     onNavigate = { viewModel.navigateTo(it) }
                                 )

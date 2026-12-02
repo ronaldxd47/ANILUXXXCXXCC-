@@ -4,6 +4,7 @@ import com.example.data.stream.model.ContainerFormat
 import com.example.data.stream.model.StreamCandidate
 import com.example.data.stream.model.StreamProtocol
 import com.example.data.stream.model.ValidationStatus
+import java.util.Locale
 
 /**
  * Hasil ranking terstruktur yang menyertakan alasan pemilihan (explainable ranking) dan penalti.
@@ -17,22 +18,19 @@ data class RankedCandidate(
 
 /**
  * Engine penilai dan perangking candidate stream berbasis bukti validasi, kompatibilitas protokol/container,
- * resolusi/codec, dan preferensi pemutaran pada LibVLC / WebView.
+ * resolusi/codec, dan preferensi pemutaran (termasuk [dataSaver] & [preferredQuality]).
  */
 object CandidateRanker {
 
-    /**
-     * Menghitung skor (0..100, atau -100..-1 untuk blacklist) beserta alasan & penalti.
-     */
     fun evaluateCandidate(
         candidate: StreamCandidate,
-        dataSaver: Boolean = false
+        dataSaver: Boolean = false,
+        preferredQuality: String = "Auto"
     ): RankedCandidate {
         val reasons = mutableListOf<String>()
         val penalties = mutableListOf<String>()
-        val lowerUrl = candidate.url.lowercase()
+        val lowerUrl = candidate.url.lowercase(Locale.US)
 
-        // 1. Hard Penalties
         if (candidate.isDeadLink || candidate.validationStatus == ValidationStatus.REJECTED) {
             return RankedCandidate(
                 candidate.copy(score = -100),
@@ -69,7 +67,6 @@ object CandidateRanker {
 
         var score = 0
 
-        // 2. Protocol & LibVLC Compatibility
         when (candidate.protocol) {
             StreamProtocol.HLS -> {
                 score += 40
@@ -107,7 +104,6 @@ object CandidateRanker {
             }
         }
 
-        // 3. Evidence-based Validation Status
         when (candidate.validationStatus) {
             ValidationStatus.PLAYBACK_CONFIRMED -> {
                 score += 35
@@ -138,7 +134,6 @@ object CandidateRanker {
             ValidationStatus.REJECTED -> Unit
         }
 
-        // 4. MIME Type Validity
         if (!candidate.mimeType.isNullOrBlank()) {
             if (candidate.mimeType.contains("mpegurl", ignoreCase = true) ||
                 candidate.mimeType.contains("video/", ignoreCase = true) ||
@@ -149,8 +144,10 @@ object CandidateRanker {
             }
         }
 
-        // 5. Quality / Codec Metadata
-        val height = candidate.quality.height
+        val height = candidate.quality.height.takeIf { it > 0 }
+            ?: inferHeightFromLabel(candidate.quality.label)
+        val preferredHeight = inferHeightFromLabel(preferredQuality)
+
         if (height > 0) {
             if (dataSaver) {
                 if (height <= 480) {
@@ -176,26 +173,53 @@ object CandidateRanker {
                     }
                 }
             }
+
+            if (!dataSaver && preferredHeight > 0 && height == preferredHeight) {
+                score += 12
+                reasons.add("Sesuai preferensi kualitas ($preferredQuality)")
+            }
         }
 
         candidate.videoCodec?.let { codec ->
-            val lowerCodec = codec.codecName.lowercase()
+            val lowerCodec = codec.codecName.lowercase(Locale.US)
             if (lowerCodec.contains("avc") || lowerCodec.contains("h264") || lowerCodec.contains("hevc") || lowerCodec.contains("vp9") || lowerCodec.contains("av1")) {
                 score += 5
                 reasons.add("Codec terdeteksi (${codec.codecName})")
             }
         }
 
-        // 6. Direct Playback Indicator
         if (candidate.isDirectVideo) {
             score += 10
             reasons.add("Direct media stream")
         }
 
-        // 7. Subtitle Bonus
         if (candidate.subtitles.isNotEmpty()) {
             score += 3
             reasons.add("Menyertakan ${candidate.subtitles.size} track subtitle")
+        }
+
+        if (candidate.validationStatus.hasVerifiedMediaEvidence && candidate.probeDurationMs > 0L) {
+            when {
+                candidate.probeDurationMs <= 250L -> {
+                    score += 14
+                    reasons.add("Server sangat cepat (${candidate.probeDurationMs}ms)")
+                }
+                candidate.probeDurationMs <= 600L -> {
+                    score += 10
+                    reasons.add("Respons server cepat (${candidate.probeDurationMs}ms)")
+                }
+                candidate.probeDurationMs <= 1200L -> {
+                    score += 6
+                    reasons.add("Respons server baik (${candidate.probeDurationMs}ms)")
+                }
+                candidate.probeDurationMs <= 2500L -> {
+                    score += 2
+                }
+                candidate.probeDurationMs > 4500L -> {
+                    score -= 4
+                    penalties.add("Respons server lambat (${candidate.probeDurationMs}ms)")
+                }
+            }
         }
 
         val finalScore = score.coerceIn(-100, 100)
@@ -207,29 +231,50 @@ object CandidateRanker {
         )
     }
 
+    private fun inferHeightFromLabel(label: String): Int = when {
+        label.contains("2160") -> 2160
+        label.contains("1440") -> 1440
+        label.contains("1080") -> 1080
+        label.contains("720") -> 720
+        label.contains("480") -> 480
+        label.contains("360") -> 360
+        else -> 0
+    }
+
     fun calculateScore(candidate: StreamCandidate, dataSaver: Boolean = false): Int =
         evaluateCandidate(candidate, dataSaver).score
 
-    /**
-     * Mengembalikan seluruh kandidat berperingkat beserta alasan & penaltinya untuk diagnostik UI.
-     */
     fun rankWithDiagnostics(
         candidates: List<StreamCandidate>,
-        dataSaver: Boolean = false
+        dataSaver: Boolean = false,
+        preferredQuality: String = "Auto"
     ): List<RankedCandidate> {
         return candidates
-            .map { evaluateCandidate(it, dataSaver) }
+            .map { evaluateCandidate(it, dataSaver, preferredQuality) }
             .filter { it.score >= 0 }
             .sortedWith(
                 compareByDescending<RankedCandidate> { it.score }
                     .thenByDescending { it.candidate.confidence }
+                    .thenBy {
+                        val ms = it.candidate.probeDurationMs
+                        if (ms > 0L) ms else Long.MAX_VALUE
+                    }
             )
     }
 
-    /**
-     * Mengurutkan candidate dari score tertinggi ke terendah, memfilter blacklist.
-     */
-    fun rankCandidates(candidates: List<StreamCandidate>, dataSaver: Boolean = false): List<StreamCandidate> {
-        return rankWithDiagnostics(candidates, dataSaver).map { it.candidate }
+    fun rankWithDiagnostics(
+        candidates: List<StreamCandidate>,
+        dataSaver: Boolean = false
+    ): List<RankedCandidate> = rankWithDiagnostics(candidates, dataSaver, "Auto")
+
+    fun rankCandidates(
+        candidates: List<StreamCandidate>,
+        dataSaver: Boolean = false,
+        preferredQuality: String = "Auto"
+    ): List<StreamCandidate> {
+        return rankWithDiagnostics(candidates, dataSaver, preferredQuality).map { it.candidate }
     }
+
+    fun rankCandidates(candidates: List<StreamCandidate>, dataSaver: Boolean = false): List<StreamCandidate> =
+        rankCandidates(candidates, dataSaver, "Auto")
 }

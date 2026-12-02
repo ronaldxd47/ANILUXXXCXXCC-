@@ -5,6 +5,7 @@ import com.example.data.stream.model.QualityInfo
 import com.example.data.stream.model.RequestPolicy
 import com.example.data.stream.model.StreamCandidate
 import org.json.JSONObject
+import java.util.Locale
 import java.util.regex.Pattern
 
 /**
@@ -15,7 +16,7 @@ class BloggerExtractor : HosterExtractor {
     override val priority: Int = 10
 
     override fun canHandle(url: String, html: String): Boolean {
-        val lower = url.lowercase()
+        val lower = url.lowercase(Locale.US)
         return lower.contains("blogger.com") ||
             lower.contains("blogspot.com") ||
             html.contains("VIDEO_CONFIG")
@@ -29,11 +30,7 @@ class BloggerExtractor : HosterExtractor {
     ): List<StreamCandidate> {
         val results = mutableListOf<StreamCandidate>()
         try {
-            val jsonPattern = Pattern.compile("var\\s+VIDEO_CONFIG\\s*=\\s*(\\{.+?\\});", Pattern.DOTALL)
-            val matcher = jsonPattern.matcher(html)
-            if (!matcher.find()) return emptyList()
-
-            val jsonString = matcher.group(1) ?: return emptyList()
+            val jsonString = extractVideoConfigJson(html) ?: return emptyList()
             val json = JSONObject(jsonString)
             val streams = json.optJSONArray("streams") ?: return emptyList()
             val subtitles = ExtractorUtils.extractSubtitles(html, pageUrl)
@@ -41,7 +38,7 @@ class BloggerExtractor : HosterExtractor {
             val parsed = mutableListOf<Pair<Int, String>>()
             for (i in 0 until streams.length()) {
                 val streamObj = streams.optJSONObject(i) ?: continue
-                val playUrl = streamObj.optString("play_url", "").trim()
+                val playUrl = ExtractorUtils.unescapeUrl(streamObj.optString("play_url", ""))
                 val formatId = streamObj.optInt("format_id", 0)
                 if (playUrl.isNotEmpty()) {
                     parsed.add(formatId to playUrl)
@@ -58,11 +55,19 @@ class BloggerExtractor : HosterExtractor {
                         18 -> "360p"
                         else -> "Auto"
                     }
+                    // CDN Blogger (googlevideo.com) tidak memerlukan header Referer/Origin embed blogger.com
+                    val bloggerPolicy = if (fullUrl.contains("googlevideo.com", ignoreCase = true)) {
+                        RequestPolicy(
+                            userAgent = requestPolicy.userAgent
+                        )
+                    } else {
+                        requestPolicy
+                    }
                     results.add(
                         StreamCandidate(
                             url = fullUrl,
                             protocol = ProtocolDetector.detect(fullUrl, "", ""),
-                            requestPolicy = requestPolicy,
+                            requestPolicy = bloggerPolicy,
                             quality = QualityInfo(label = qualityLabel),
                             subtitles = subtitles,
                             isDirectVideo = true,
@@ -75,5 +80,44 @@ class BloggerExtractor : HosterExtractor {
         } catch (_: Exception) {
         }
         return results
+    }
+
+    private fun extractVideoConfigJson(html: String): String? {
+        val anchorPattern = Pattern.compile("var\\s+VIDEO_CONFIG\\s*=\\s*\\{")
+        val matcher = anchorPattern.matcher(html)
+        if (!matcher.find()) return null
+
+        val startIndex = matcher.end() - 1
+        var depth = 0
+        var inString = false
+        var escaped = false
+
+        for (i in startIndex until html.length) {
+            val ch = html[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (ch == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                when (ch) {
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return html.substring(startIndex, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 }

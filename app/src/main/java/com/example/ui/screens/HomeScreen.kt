@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AnimeSource
 import com.example.ui.AnimeViewModel
 import com.example.ui.Screen
@@ -40,11 +41,11 @@ import java.util.Calendar
 
 @Composable
 fun HomeScreen(viewModel: AnimeViewModel) {
-    val latestUpdates by viewModel.latestUpdates.collectAsState()
-    val trendingAnime by viewModel.trendingAnime.collectAsState()
-    val historyAnime by viewModel.historyAnime.collectAsState()
-    val scheduleState by viewModel.scheduleState.collectAsState()
-    val userProfile by viewModel.userProfile.collectAsState()
+    val latestUpdates by viewModel.latestUpdates.collectAsStateWithLifecycle()
+    val trendingAnime by viewModel.trendingAnime.collectAsStateWithLifecycle()
+    val historyAnime by viewModel.historyAnime.collectAsStateWithLifecycle()
+    val scheduleState by viewModel.scheduleState.collectAsStateWithLifecycle()
+    val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
 
     var selectedCategoryFilter by remember { mutableStateOf("ALL") }
 
@@ -352,10 +353,11 @@ private fun HomeEditorialTopBar(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = "VIBESTREAM",
+                text = "NIMEKO",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.testTag("home_brand_title")
             )
             Text(
                 text = "Kurasi rilis terbaru • $userName",

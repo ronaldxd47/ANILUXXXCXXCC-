@@ -48,10 +48,14 @@ object ContainerSniffer {
             }
         }
 
-        // 4. MPEG-TS: Sync byte 0x47 berulang setiap 188 bytes (butuh minimal index 188 -> size > 188)
-        if (bytes.size > 188) {
-            if ((bytes[0].toInt() and 0xFF) == 0x47 && (bytes[188].toInt() and 0xFF) == 0x47) {
-                return ContainerFormat.MPEG_TS
+        // 4. MPEG-TS: Sync byte 0x47 berulang setiap 188 bytes (butuh minimal 189 byte agar index 188 aman)
+        if (bytes.size >= 189) {
+            val hasFirstTwoSyncs = (bytes[0].toInt() and 0xFF) == 0x47 &&
+                (bytes[188].toInt() and 0xFF) == 0x47
+            if (hasFirstTwoSyncs) {
+                if (bytes.size < 377 || (bytes[376].toInt() and 0xFF) == 0x47) {
+                    return ContainerFormat.MPEG_TS
+                }
             }
         }
 
@@ -72,7 +76,14 @@ object ContainerSniffer {
             }
         }
 
-        // 7. AAC ADTS: Syncword 0xFFF (0xFF followed by 0xF0..0xFF)
+        // 7. MP3 ID3v2 Header: "ID3"
+        if (bytes.size >= 3) {
+            if (bytes[0] == 0x49.toByte() && bytes[1] == 0x44.toByte() && bytes[2] == 0x33.toByte()) {
+                return ContainerFormat.MP3
+            }
+        }
+
+        // 8. AAC ADTS: Syncword 0xFFF (0xFF followed by 0xF0..0xFF)
         if (bytes.size >= 2) {
             val b0 = bytes[0].toInt() and 0xFF
             val b1 = bytes[1].toInt() and 0xF0
@@ -96,16 +107,16 @@ object ContainerSniffer {
             return ContainerFormat.MPEG_TS
         }
 
-        // Fallback heuristic URL extension
+        // Fallback heuristic URL extension (hanya dari ekstensi eksplisit, tidak memaksa format lain ke MP4)
         return when {
-            lowerUrl.contains(".mp4") || lowerUrl.contains("videoplayback") -> ContainerFormat.MP4
-            lowerUrl.contains(".webm") -> ContainerFormat.WEBM
-            lowerUrl.contains(".mkv") -> ContainerFormat.MATROSKA
-            lowerUrl.contains(".ts") -> ContainerFormat.MPEG_TS
-            lowerUrl.contains(".flv") -> ContainerFormat.FLV
-            lowerUrl.contains(".m4s") -> ContainerFormat.FMP4
-            lowerUrl.contains(".mp3") -> ContainerFormat.MP3
-            lowerUrl.contains(".aac") -> ContainerFormat.ADTS
+            lowerUrl.endsWith(".mp4") || lowerUrl.contains(".mp4?") || lowerUrl.contains("videoplayback") -> ContainerFormat.MP4
+            lowerUrl.endsWith(".webm") || lowerUrl.contains(".webm?") -> ContainerFormat.WEBM
+            lowerUrl.endsWith(".mkv") || lowerUrl.contains(".mkv?") -> ContainerFormat.MATROSKA
+            lowerUrl.endsWith(".ts") || lowerUrl.contains(".ts?") -> ContainerFormat.MPEG_TS
+            lowerUrl.endsWith(".flv") || lowerUrl.contains(".flv?") -> ContainerFormat.FLV
+            lowerUrl.endsWith(".m4s") || lowerUrl.contains(".m4s?") -> ContainerFormat.FMP4
+            lowerUrl.endsWith(".mp3") || lowerUrl.contains(".mp3?") -> ContainerFormat.MP3
+            lowerUrl.endsWith(".aac") || lowerUrl.contains(".aac?") -> ContainerFormat.ADTS
             else -> ContainerFormat.UNKNOWN
         }
     }

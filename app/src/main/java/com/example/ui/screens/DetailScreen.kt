@@ -31,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AnimeSource
 import com.example.data.ScrapedAnime
 import com.example.ui.AnimeViewModel
@@ -43,9 +44,9 @@ import com.example.utils.FormatUtils
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DetailScreen(viewModel: AnimeViewModel) {
-    val animeDetailState by viewModel.animeDetail.collectAsState()
-    val bookmarkedAnime by viewModel.bookmarkedAnime.collectAsState()
-    val selectedUrl = viewModel.selectedAnimeUrl.collectAsState().value.orEmpty()
+    val animeDetailState by viewModel.animeDetail.collectAsStateWithLifecycle()
+    val bookmarkedAnime by viewModel.bookmarkedAnime.collectAsStateWithLifecycle()
+    val selectedUrl = viewModel.selectedAnimeUrl.collectAsStateWithLifecycle().value.orEmpty()
 
     var sortDescending by remember(selectedUrl) { mutableStateOf(true) }
 

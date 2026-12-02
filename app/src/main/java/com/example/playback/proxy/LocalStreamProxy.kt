@@ -2,9 +2,10 @@ package com.example.playback.proxy
 
 import android.util.Log
 import com.example.data.BaseAnimestreamScraper
+import com.example.data.network.NetworkClientProvider
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.model.RequestPolicy
-import okhttp3.Headers
+import com.example.data.stream.model.RequestStage
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -35,8 +36,8 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Keamanan & Isolasi:
  * - Hanya bind ke `127.0.0.1` dengan port ephemeral dan token sesi acak per sesi.
- * - Menggunakan [RequestPolicy.headersForRequest] sehingga credential host tidak pernah bocor ke CDN pihak ketiga.
- * - Memblokir target loopback/private upstream untuk mencegah SSRF.
+ * - Menggunakan [RequestPolicy.headersForStage] di setiap hop redirect agar credential tidak bocor ke CDN pihak ketiga.
+ * - Memblokir target loopback/private upstream (termasuk redirect) untuk mencegah SSRF.
  */
 class LocalStreamProxy(
     private val httpClient: OkHttpClient = defaultClient()
@@ -44,17 +45,14 @@ class LocalStreamProxy(
     companion object {
         private const val TAG = "LocalStreamProxy"
         private const val MAX_PLAYLIST_BYTES = 2 * 1024 * 1024 // 2 MB cap untuk manifest HLS/DASH
+        private const val MAX_REDIRECT_HOPS = 5
 
-        private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .build()
+        private fun monotonicNowMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+
+        private fun defaultClient(): OkHttpClient = NetworkClientProvider.streamClient
 
         /**
-         * Menentukan apakah [ResolvedStream] membutuhkan [LocalStreamProxy] agar tidak ada header
-         * penting (`Origin`, `Cookie`, `Authorization`, atau custom stage headers) yang terbuang diam-diam.
+         * Menentukan apakah [ResolvedStream] WAJIB diproksi untuk keutuhan header sensitif (`Origin`, `Cookie`, custom stage headers).
          */
         fun requiresProxy(stream: ResolvedStream): Boolean {
             if (!stream.url.startsWith("http://", ignoreCase = true) &&
@@ -80,6 +78,22 @@ class LocalStreamProxy(
 
             val nativelyHandledKeys = setOf("user-agent", "referer", "accept", "host", "content-length")
             return allCustomKeys.any { it !in nativelyHandledKeys && !it.startsWith("sec-fetch-") }
+        }
+
+        /**
+         * Menentukan apakah stream sebaiknya melalui [LocalStreamProxy] saat diputar oleh LibVLC.
+         * Semua stream HTTP/HTTPS eksternal (Anichin/Samehadaku/CDN) memanfaatkan HTTP/2 ConnectionPool,
+         * SmartDoHDns, CookieJar bersama WebView, continuity Referer lintas redirect 302, dan buffer 64 KB.
+         */
+        fun shouldUseProxyForVlc(stream: ResolvedStream): Boolean {
+            val url = stream.url.trim()
+            if (!url.startsWith("http://", ignoreCase = true) &&
+                !url.startsWith("https://", ignoreCase = true)
+            ) {
+                return false
+            }
+            val host = runCatching { URI(url).host?.lowercase(Locale.US) }.getOrNull().orEmpty()
+            return host != "127.0.0.1" && host != "localhost"
         }
 
         internal fun isSafePublicUpstreamUrl(rawUrl: String): Boolean {
@@ -196,7 +210,7 @@ class LocalStreamProxy(
     data class UpstreamFailureRecord(
         val statusCode: Int,
         val redactedUrl: String,
-        val timestampMs: Long = System.currentTimeMillis()
+        val timestampMs: Long = monotonicNowMs()
     )
 
     private val running = AtomicBoolean(false)
@@ -235,7 +249,7 @@ class LocalStreamProxy(
                     break
                 }
             }
-        }, "Vibestream-LocalProxy").apply {
+        }, "Nimeko-LocalProxy").apply {
             isDaemon = true
             start()
         }
@@ -256,7 +270,7 @@ class LocalStreamProxy(
 
     fun consumeLastUpstreamFailure(maxAgeMs: Long = 10_000L): UpstreamFailureRecord? {
         val rec = lastUpstreamFailure.get() ?: return null
-        return if (System.currentTimeMillis() - rec.timestampMs <= maxAgeMs) rec else null
+        return if (monotonicNowMs() - rec.timestampMs <= maxAgeMs) rec else null
     }
 
     private fun baseUrl(): String = "http://127.0.0.1:$port"
@@ -276,9 +290,13 @@ class LocalStreamProxy(
 
     private fun handleClient(socket: Socket) {
         socket.use { client ->
-            runCatching { client.soTimeout = 20_000 }
+            runCatching {
+                client.soTimeout = 25_000
+                client.tcpNoDelay = true
+                client.sendBufferSize = 128 * 1024
+            }
             val input = BufferedInputStream(client.getInputStream())
-            val output = BufferedOutputStream(client.getOutputStream())
+            val output = BufferedOutputStream(client.getOutputStream(), 32 * 1024)
 
             val requestLines = readHttpHeaderLines(input) ?: return
             if (requestLines.isEmpty()) return
@@ -315,36 +333,26 @@ class LocalStreamProxy(
             val clientHeaders = parseClientHeaders(requestLines.drop(1))
             val policy = activePolicy.get()
             val isManifest = stage == "manifest" || targetUrl.lowercase(Locale.US).contains(".m3u8")
-            val isKey = stage == "key"
-            val isSubtitle = stage == "subtitle"
-
-            val effectiveHeaders = policy.headersForRequest(
-                targetUrl = targetUrl,
-                isSubtitle = isSubtitle,
-                isKey = isKey,
-                isManifest = isManifest
-            )
-
-            val upstreamReqBuilder = Request.Builder().url(targetUrl)
-            if (method == "HEAD") upstreamReqBuilder.head() else upstreamReqBuilder.get()
-
-            effectiveHeaders.forEach { (k, v) ->
-                if (k.isNotBlank() && v.isNotBlank() &&
-                    !k.equals("Host", ignoreCase = true) &&
-                    !k.equals("Content-Length", ignoreCase = true)
-                ) {
-                    upstreamReqBuilder.header(k, v)
-                }
-            }
-            clientHeaders["range"]?.let { rangeHeader ->
-                upstreamReqBuilder.header("Range", rangeHeader)
-            }
-            clientHeaders["if-range"]?.let { ifRange ->
-                upstreamReqBuilder.header("If-Range", ifRange)
+            val stageEnum = when {
+                stage == "subtitle" -> RequestStage.SUBTITLE
+                stage == "key" -> RequestStage.KEY
+                isManifest -> RequestStage.MANIFEST
+                stage == "iframe" -> RequestStage.IFRAME
+                stage == "api" -> RequestStage.API
+                else -> RequestStage.SEGMENT
             }
 
             val upstreamResponse: Response = try {
-                httpClient.newCall(upstreamReqBuilder.build()).execute()
+                executeWithSafeRedirects(
+                    initialUrl = targetUrl,
+                    method = method,
+                    policy = policy,
+                    stage = stageEnum,
+                    clientHeaders = clientHeaders
+                ) ?: run {
+                    writeSimpleResponse(output, 403, "Forbidden", "Blocked unsafe redirect target")
+                    return
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Upstream proxy fetch failed for ${BaseAnimestreamScraper.redactForLog(targetUrl)}: ${e.message}")
                 writeSimpleResponse(output, 502, "Bad Gateway", "Upstream error")
@@ -436,7 +444,8 @@ class LocalStreamProxy(
                     output.flush()
 
                     val bodyStream = resp.body?.byteStream() ?: return
-                    val buffer = ByteArray(16 * 1024)
+                    val bufSize = NetworkClientProvider.recommendedProxyBufferBytes()
+                    val buffer = ByteArray(bufSize)
                     while (running.get()) {
                         val read = bodyStream.read(buffer)
                         if (read == -1) break
@@ -447,6 +456,58 @@ class LocalStreamProxy(
                     // Klien (LibVLC) menutup koneksi lebih awal saat seek/probe moov atom — normal.
                 }
             }
+        }
+    }
+
+    private fun executeWithSafeRedirects(
+        initialUrl: String,
+        method: String,
+        policy: RequestPolicy,
+        stage: RequestStage,
+        clientHeaders: Map<String, String>
+    ): Response? {
+        var currentUrl = initialUrl
+        var hops = 0
+        while (true) {
+            val effectiveHeaders = policy.headersForStage(currentUrl, stage)
+            val upstreamReqBuilder = Request.Builder().url(currentUrl)
+            if (method == "HEAD") upstreamReqBuilder.head() else upstreamReqBuilder.get()
+
+            effectiveHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank() &&
+                    !k.equals("Host", ignoreCase = true) &&
+                    !k.equals("Content-Length", ignoreCase = true)
+                ) {
+                    upstreamReqBuilder.header(k, v)
+                }
+            }
+            clientHeaders["range"]?.let { rangeHeader ->
+                upstreamReqBuilder.header("Range", rangeHeader)
+            }
+            clientHeaders["if-range"]?.let { ifRange ->
+                upstreamReqBuilder.header("If-Range", ifRange)
+            }
+            if (stage == RequestStage.SEGMENT) {
+                upstreamReqBuilder.header("Accept-Encoding", "identity")
+            }
+
+            val resp = httpClient.newCall(upstreamReqBuilder.build()).execute()
+            if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                val location = resp.header("Location")
+                resp.close()
+                if (location.isNullOrBlank() || hops >= MAX_REDIRECT_HOPS) {
+                    return null
+                }
+                val nextUrl = resolveUri(runCatching { URI(currentUrl) }.getOrNull(), location) ?: return null
+                if (!isSafePublicUpstreamUrl(nextUrl)) {
+                    Log.w(TAG, "Blocked unsafe proxy redirect target")
+                    return null
+                }
+                currentUrl = nextUrl
+                hops++
+                continue
+            }
+            return resp
         }
     }
 

@@ -6,6 +6,7 @@ import android.util.Log
 import android.view.View
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.example.data.network.NetworkClientProvider
 import com.example.data.stream.ResolvedStream
 import com.example.data.stream.StreamMediaType
 import com.example.data.stream.detector.ProtocolDetector
@@ -33,6 +34,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.videolan.libvlc.util.VLCVideoLayout
+
+/**
+ * Hasil terstruktur penyiapan media di [PlayerManager] agar controller menerima kegagalan bertipe
+ * tanpa mengandalkan exception tak terklasifikasi.
+ */
+sealed class PreparedPlaybackResult {
+    data class Success(val redactedUrl: String) : PreparedPlaybackResult()
+    data class PrepareFailure(val reason: String, val cause: Throwable? = null) : PreparedPlaybackResult()
+    data class UnsupportedFormat(
+        val reason: String,
+        val protocol: StreamProtocol,
+        val container: com.example.data.stream.model.ContainerFormat
+    ) : PreparedPlaybackResult()
+    data class Timeout(val reason: String) : PreparedPlaybackResult()
+    data class NetworkError(val reason: String, val httpStatusCode: Int? = null) : PreparedPlaybackResult()
+    data class Cancelled(val reason: String = "Persiapan media dibatalkan") : PreparedPlaybackResult()
+}
 
 /**
  * Callback listener dari [PlayerManager] ke UI orchestrator & [PlaybackController].
@@ -75,6 +93,7 @@ class PlayerManager private constructor(context: Context) {
     private var forceSoftwareDecoderForCurrentStream: Boolean = false
     private var dataSaverEnabled: Boolean = false
     private var subtitleStylePreference: String = "Kuning Sinematik"
+    private var graphicsProfilePreference: String = "Seimbang"
     private var currentPlaybackSpeed: Float = 1.0f
     private var activeStream: ResolvedStream? = null
     private var pendingStartPositionMs: Long = 0L
@@ -83,6 +102,8 @@ class PlayerManager private constructor(context: Context) {
     private var loadingTimeoutJob: Job? = null
     private var voutWatchdogJob: Job? = null
     private var hasNotifiedEnded: Boolean = false
+    @Volatile
+    private var isPreparingStream: Boolean = false
 
     private val _engineState = MutableStateFlow(PlaybackEngineState.IDLE)
     val engineState: StateFlow<PlaybackEngineState> = _engineState.asStateFlow()
@@ -176,6 +197,7 @@ class PlayerManager private constructor(context: Context) {
 
     private fun createCallbacks(): VlcBackendCallbacks = object : VlcBackendCallbacks {
         override fun onOpening() {
+            isPreparingStream = false
             _engineState.value = PlaybackEngineState.OPENING
             _isBuffering.value = true
             _bufferingPercent.value = 0
@@ -197,6 +219,7 @@ class PlayerManager private constructor(context: Context) {
         }
 
         override fun onPlaying() {
+            isPreparingStream = false
             loadingTimeoutJob?.cancel()
             _engineState.value = PlaybackEngineState.PLAYING
             _isPlaying.value = true
@@ -232,6 +255,7 @@ class PlayerManager private constructor(context: Context) {
         }
 
         override fun onStopped() {
+            if (isPreparingStream) return
             cancelWatchdogs()
             _engineState.value = PlaybackEngineState.STOPPED
             _isPlaying.value = false
@@ -326,18 +350,24 @@ class PlayerManager private constructor(context: Context) {
         listener: VlcPlaybackListener? = null,
         hardwareAccel: Boolean = hardwareAccelEnabled,
         dataSaver: Boolean = dataSaverEnabled,
-        subtitleStyle: String = subtitleStylePreference
+        subtitleStyle: String = subtitleStylePreference,
+        graphicsProfile: String = graphicsProfilePreference
     ): Boolean {
         hardwareAccelEnabled = hardwareAccel
         dataSaverEnabled = dataSaver
         subtitleStylePreference = subtitleStyle
+        graphicsProfilePreference = graphicsProfile
         externalListener = listener
 
         val userAgent = customHeaders["User-Agent"]?.takeIf { it.isNotBlank() }
-            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         val options = PlayerTrackHelper.buildLibVlcOptions(
             subtitleStyle = subtitleStylePreference,
-            networkCachingMs = if (dataSaverEnabled) 2500 else 1600,
+            networkCachingMs = NetworkClientProvider.recommendedLibVlcNetworkCachingMs(
+                context = appContext,
+                dataSaverEnabled = dataSaverEnabled,
+                graphicsProfile = graphicsProfilePreference
+            ),
             userAgent = userAgent
         )
         val sig = options.joinToString("|")
@@ -352,7 +382,7 @@ class PlayerManager private constructor(context: Context) {
         }
 
         return try {
-            Log.d(TAG, "Initializing LibVLC backend (hwAccel=$hardwareAccelEnabled)")
+            Log.d(TAG, "Initializing LibVLC backend (hwAccel=$hardwareAccelEnabled, profile=$graphicsProfilePreference)")
             val callbacks = createCallbacks()
             val created = testBackendFactory?.invoke(options, callbacks)
                 ?: if (isRobolectricEnvironment()) {
@@ -401,17 +431,23 @@ class PlayerManager private constructor(context: Context) {
     fun configureOptions(
         hardwareAccel: Boolean,
         dataSaver: Boolean,
-        subtitleStyle: String = subtitleStylePreference
+        subtitleStyle: String = subtitleStylePreference,
+        graphicsProfile: String = graphicsProfilePreference
     ) {
         val prevAccel = hardwareAccelEnabled
         val prevStyle = subtitleStylePreference
+        val prevProfile = graphicsProfilePreference
+        val prevDataSaver = dataSaverEnabled
         hardwareAccelEnabled = hardwareAccel
         dataSaverEnabled = dataSaver
         subtitleStylePreference = subtitleStyle
+        graphicsProfilePreference = graphicsProfile
 
-        val styleChanged = prevStyle != subtitleStyle
-        val accelChanged = prevAccel != hardwareAccel
-        if ((styleChanged || accelChanged) && backend != null) {
+        val optionsChanged = prevStyle != subtitleStyle ||
+            prevAccel != hardwareAccel ||
+            prevProfile != graphicsProfile ||
+            prevDataSaver != dataSaver
+        if (optionsChanged && backend != null) {
             val savedLayout = attachedLayout ?: pendingLayoutForAttach
             val savedStream = activeStream
             val savedPos = _currentPosition.value.coerceAtLeast(0L)
@@ -423,7 +459,8 @@ class PlayerManager private constructor(context: Context) {
                 listener = listener,
                 hardwareAccel = hardwareAccel,
                 dataSaver = dataSaver,
-                subtitleStyle = subtitleStyle
+                subtitleStyle = subtitleStyle,
+                graphicsProfile = graphicsProfile
             )
             savedLayout?.let { attachVideoLayout(it) }
             if (savedStream != null) {
@@ -568,30 +605,43 @@ class PlayerManager private constructor(context: Context) {
     }
 
     @Synchronized
-    fun prepareStream(
+    fun prepareStreamTyped(
         stream: ResolvedStream,
         playWhenReady: Boolean = true,
         startPositionMs: Long = 0L,
         forceSoftwareDecoder: Boolean = false
-    ): Result<Unit> {
-        val useHw = hardwareAccelEnabled && !forceSoftwareDecoder
-        forceSoftwareDecoderForCurrentStream = forceSoftwareDecoder
+    ): PreparedPlaybackResult {
+        if (stream.url.isBlank() ||
+            (!stream.url.startsWith("http://", ignoreCase = true) && !stream.url.startsWith("https://", ignoreCase = true))
+        ) {
+            return PreparedPlaybackResult.UnsupportedFormat(
+                reason = "Skema URL stream tidak didukung LibVLC",
+                protocol = stream.protocol,
+                container = stream.container
+            )
+        }
+        val profileForcesSw = graphicsProfilePreference.contains("Kompatibilitas", ignoreCase = true)
+        val useHw = hardwareAccelEnabled && !forceSoftwareDecoder && !profileForcesSw
+        forceSoftwareDecoderForCurrentStream = forceSoftwareDecoder || profileForcesSw
         _usingSoftwareDecoder.value = !useHw
 
         if (backend == null) {
             val initialized = initializePlayer(
                 customHeaders = stream.headers,
                 listener = externalListener,
-                hardwareAccel = useHw
+                hardwareAccel = useHw,
+                dataSaver = dataSaverEnabled,
+                subtitleStyle = subtitleStylePreference,
+                graphicsProfile = graphicsProfilePreference
             )
             if (!initialized) {
-                return Result.failure(
-                    IllegalStateException(_lastError.value?.message ?: "LibVLC belum siap")
+                return PreparedPlaybackResult.PrepareFailure(
+                    reason = _lastError.value?.message ?: "LibVLC belum siap"
                 )
             }
         }
 
-        val activeBackend = backend ?: return Result.failure(IllegalStateException("LibVLC backend null"))
+        val activeBackend = backend ?: return PreparedPlaybackResult.PrepareFailure("LibVLC backend null")
 
         cancelWatchdogs()
         hasNotifiedEnded = false
@@ -619,7 +669,8 @@ class PlayerManager private constructor(context: Context) {
         _currentPosition.value = pendingStartPositionMs
 
         return try {
-            val useProxy = LocalStreamProxy.requiresProxy(stream)
+            isPreparingStream = true
+            val useProxy = LocalStreamProxy.shouldUseProxyForVlc(stream) || LocalStreamProxy.requiresProxy(stream)
             val playbackUrl = if (useProxy) {
                 val effectivePolicy = if (stream.requestPolicy == RequestPolicy() && stream.headers.isNotEmpty()) {
                     RequestPolicy.fromMap(stream.headers, stream.originalIframeUrl ?: stream.url)
@@ -642,7 +693,8 @@ class PlayerManager private constructor(context: Context) {
                 stream = stream,
                 effectivePlaybackUrl = playbackUrl,
                 useHardwareDecoder = useHw,
-                dataSaverEnabled = dataSaverEnabled
+                dataSaverEnabled = dataSaverEnabled,
+                graphicsProfile = graphicsProfilePreference
             )
             val externalSubtitles = PlayerTrackHelper.filterSafeExternalSubtitles(stream.subtitles)
                 .map { sub ->
@@ -658,6 +710,7 @@ class PlayerManager private constructor(context: Context) {
                 playbackSpeed = currentPlaybackSpeed,
                 aspectRatio = _aspectRatio.value
             )
+            isPreparingStream = false
 
             startLoadingTimeoutWatchdog()
 
@@ -669,8 +722,21 @@ class PlayerManager private constructor(context: Context) {
                     Log.d(TAG, "Deferring play() until VLCVideoLayout surface is ready")
                 }
             }
-            Result.success(Unit)
+            PreparedPlaybackResult.Success(redactUrl(stream.url))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            isPreparingStream = false
+            cancelWatchdogs()
+            PreparedPlaybackResult.Cancelled()
+        } catch (e: java.net.SocketTimeoutException) {
+            isPreparingStream = false
+            cancelWatchdogs()
+            PreparedPlaybackResult.Timeout(e.message ?: "Timeout menyiapkan stream LibVLC")
+        } catch (e: java.io.IOException) {
+            isPreparingStream = false
+            cancelWatchdogs()
+            PreparedPlaybackResult.NetworkError(e.message ?: "Kendala jaringan menyiapkan stream")
         } catch (e: Exception) {
+            isPreparingStream = false
             cancelWatchdogs()
             Log.e(TAG, "Error preparing LibVLC media: ${e.message}")
             val failure = PlayerFailure(
@@ -681,7 +747,24 @@ class PlayerManager private constructor(context: Context) {
             _engineState.value = PlaybackEngineState.ERROR
             _isBuffering.value = false
             _lastError.value = failure
-            Result.failure(e)
+            PreparedPlaybackResult.PrepareFailure(failure.message, e)
+        }
+    }
+
+    @Synchronized
+    fun prepareStream(
+        stream: ResolvedStream,
+        playWhenReady: Boolean = true,
+        startPositionMs: Long = 0L,
+        forceSoftwareDecoder: Boolean = false
+    ): Result<Unit> {
+        return when (val res = prepareStreamTyped(stream, playWhenReady, startPositionMs, forceSoftwareDecoder)) {
+            is PreparedPlaybackResult.Success -> Result.success(Unit)
+            is PreparedPlaybackResult.PrepareFailure -> Result.failure(res.cause ?: IllegalStateException(res.reason))
+            is PreparedPlaybackResult.UnsupportedFormat -> Result.failure(IllegalArgumentException(res.reason))
+            is PreparedPlaybackResult.Timeout -> Result.failure(java.net.SocketTimeoutException(res.reason))
+            is PreparedPlaybackResult.NetworkError -> Result.failure(java.io.IOException(res.reason))
+            is PreparedPlaybackResult.Cancelled -> Result.failure(kotlinx.coroutines.CancellationException(res.reason))
         }
     }
 
@@ -707,6 +790,13 @@ class PlayerManager private constructor(context: Context) {
             runCatching { activeBackend.time = target }
         }
     }
+
+    @Synchronized
+    fun prepareCandidateTyped(
+        candidate: StreamCandidate,
+        playWhenReady: Boolean = true,
+        startPositionMs: Long = 0L
+    ): PreparedPlaybackResult = prepareStreamTyped(candidate.toResolvedStream(), playWhenReady, startPositionMs)
 
     @Synchronized
     fun prepareCandidate(

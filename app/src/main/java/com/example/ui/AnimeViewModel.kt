@@ -92,6 +92,9 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _cacheSize = MutableStateFlow("0 KB")
     val cacheSize: StateFlow<String> = _cacheSize.asStateFlow()
 
+    private val _lastCacheClearResult = MutableStateFlow<CacheClearResult?>(null)
+    val lastCacheClearResult: StateFlow<CacheClearResult?> = _lastCacheClearResult.asStateFlow()
+
     private val navigationStack = mutableListOf<Screen>()
     private var refreshJob: Job? = null
     private var searchJob: Job? = null
@@ -453,8 +456,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             animeRepository.invalidateCache()
             scheduleRepository.invalidateCache()
-            _cacheSize.value = preferencesRepository.clearAppCache()
+            val result = preferencesRepository.clearAppCacheDetailed()
+            _cacheSize.value = result.remainingLabel
+            _lastCacheClearResult.value = result
         }
+    }
+
+    fun consumeCacheClearResult() {
+        _lastCacheClearResult.value = null
     }
 
     // Navigation

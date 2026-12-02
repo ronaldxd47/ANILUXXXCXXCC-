@@ -1039,4 +1039,107 @@ class PlaybackPipelineTest {
             rewritten.contains("stage=manifest")
         )
     }
+
+    @Test
+    fun `test FormatUtils normalizeServerEmbeds standardizes labels and removes blank or duplicate URLs`() {
+        val raw = listOf(
+            com.example.data.StreamEmbed("Vidhide 1080p", "https://vidhidepro.com/v/abc"),
+            com.example.data.StreamEmbed("Blank Mirror", ""),
+            com.example.data.StreamEmbed("P2P Duplicate", "https://vidhidepro.com/v/abc"),
+            com.example.data.StreamEmbed("KrakenFiles HD", "https://krakenfiles.com/view/xyz/file.html")
+        )
+        val normalized = com.example.utils.FormatUtils.normalizeServerEmbeds(raw)
+        assertEquals(2, normalized.size)
+        assertEquals("Server 1", normalized[0].serverName)
+        assertEquals("https://vidhidepro.com/v/abc", normalized[0].iframeUrl)
+        assertEquals("Server 2", normalized[1].serverName)
+        assertEquals("https://krakenfiles.com/view/xyz/file.html", normalized[1].iframeUrl)
+    }
+
+    @Test
+    fun `test LocalStreamProxy shouldUseProxyForVlc routes external http streams while preserving requiresProxy`() {
+        val simpleExternal = ResolvedStream(
+            url = "https://cdn.example.com/video/master.m3u8",
+            mediaType = StreamMediaType.HLS,
+            protocol = StreamProtocol.HLS,
+            isDirectVideo = true,
+            headers = mapOf(
+                "Referer" to "https://vidhidepro.com/v/abc",
+                "User-Agent" to "Mozilla/5.0"
+            )
+        )
+        assertFalse("Simple headered stream must keep requiresProxy == false", LocalStreamProxy.requiresProxy(simpleExternal))
+        assertTrue("External HTTPS stream should use LocalStreamProxy for LibVLC", LocalStreamProxy.shouldUseProxyForVlc(simpleExternal))
+
+        val alreadyProxied = simpleExternal.copy(url = "http://127.0.0.1:42000/s/tok?url=x")
+        assertFalse("Loopback proxy URL must not be double-proxied", LocalStreamProxy.shouldUseProxyForVlc(alreadyProxied))
+    }
+
+    @Test
+    fun `test PackedHosterExtractor extracts hls2 from packed JS and enforces page referer for third-party embed`() {
+        val packedHtml = """
+            <html><head><title>Vidhide Player</title></head><body>
+            <script>
+            eval(function(p,a,c,k,e,d){while(c--)if(k[c])p=p.replace(new RegExp('\\b'+c.toString(a)+'\\b','g'),k[c]);return p}('0={"1":"2://3.4/5/6.7?8=9"};',10,10,'sources|hls2|https|cdn|vidhide|hls|master|m3u8|t|abc'.split('|'),0,{}))
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val pageUrl = "https://vidhidepro.com/e/episode12"
+        val extracted = com.example.data.stream.extractor.HosterExtractorRegistry.extractAll(
+            pageUrl = pageUrl,
+            html = packedHtml,
+            serverName = "Server 1",
+            requestPolicy = RequestPolicy(referer = "https://anichin.cafe/ep-12/")
+        )
+        val hlsCandidate = extracted.firstOrNull { it.url.contains("master.m3u8") }
+        assertTrue("Expected packed JS hls2 URL to be extracted", hlsCandidate != null)
+        assertEquals(StreamProtocol.HLS, hlsCandidate!!.protocol)
+        assertEquals(
+            "Third-party hoster stream must carry embed page URL as referer",
+            pageUrl,
+            hlsCandidate.requestPolicy.referer
+        )
+    }
+
+    @Test
+    fun `test CandidateRanker favors faster verified server when probeDurationMs differs`() {
+        val slowServer = StreamCandidate(
+            url = "https://slow-cdn.example.com/720p.m3u8",
+            protocol = StreamProtocol.HLS,
+            quality = com.example.data.stream.model.QualityInfo("720p", 720),
+            validationStatus = ValidationStatus.IDENTIFIED,
+            isValidated = true,
+            isDirectVideo = true,
+            providerName = "Server 1",
+            probeDurationMs = 950L
+        )
+        val fastServer = slowServer.copy(
+            url = "https://fast-cdn.example.com/720p.m3u8",
+            providerName = "Server 2",
+            probeDurationMs = 75L
+        )
+        val ranked = com.example.data.stream.ranking.CandidateRanker.rankCandidates(listOf(slowServer, fastServer))
+        assertEquals("Server 2", ranked.first().providerName)
+    }
+
+    @Test
+    fun `test NetworkClientProvider adaptive network tuning returns positive bounds`() {
+        val appContext = RuntimeEnvironment.getApplication()
+        com.example.data.network.NetworkClientProvider.initialize(appContext)
+        val wifiCacheMs = com.example.data.network.NetworkClientProvider.recommendedLibVlcNetworkCachingMs(
+            context = appContext,
+            dataSaverEnabled = false,
+            graphicsProfile = "Performa Tinggi (Hardware)"
+        )
+        val saverCacheMs = com.example.data.network.NetworkClientProvider.recommendedLibVlcNetworkCachingMs(
+            context = appContext,
+            dataSaverEnabled = true,
+            graphicsProfile = "Performa Tinggi (Hardware)"
+        )
+        assertTrue("High-performance LibVLC cache should be <= 1600ms, was $wifiCacheMs", wifiCacheMs in 800..1600)
+        assertEquals(2500, saverCacheMs)
+        assertTrue(com.example.data.network.NetworkClientProvider.recommendedProbeConcurrency(appContext, false) >= 2)
+        assertTrue(com.example.data.network.NetworkClientProvider.recommendedProxyBufferBytes(appContext) >= 32 * 1024)
+    }
 }

@@ -54,7 +54,7 @@ private fun isDestinationSelected(dest: NavDestination, activeScreen: Screen): B
 }
 
 @Composable
-fun VibestreamNavigationBar(
+fun NimekoNavigationBar(
     activeScreen: Screen,
     onNavigate: (Screen) -> Unit,
     modifier: Modifier = Modifier
@@ -100,7 +100,7 @@ fun VibestreamNavigationBar(
 }
 
 @Composable
-fun VibestreamNavigationRail(
+fun NimekoNavigationRail(
     activeScreen: Screen,
     onNavigate: (Screen) -> Unit,
     modifier: Modifier = Modifier
@@ -143,3 +143,4 @@ fun VibestreamNavigationRail(
         Spacer(modifier = Modifier.weight(1f))
     }
 }
+

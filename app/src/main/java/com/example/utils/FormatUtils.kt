@@ -68,4 +68,17 @@ object FormatUtils {
             mFormatter.format("%02d:%02d", minutes, seconds).toString()
         }
     }
+
+    /**
+     * Menyeragamkan label daftar server menjadi "Server 1", "Server 2", dst.
+     * untuk tampilan UI sembari mempertahankan URL embed asli serta membuang duplikat URL kosong.
+     */
+    fun normalizeServerEmbeds(embeds: List<com.example.data.StreamEmbed>): List<com.example.data.StreamEmbed> {
+        return embeds
+            .filter { it.iframeUrl.isNotBlank() }
+            .distinctBy { it.iframeUrl.trim() }
+            .mapIndexed { index, embed ->
+                embed.copy(serverName = "Server ${index + 1}")
+            }
+    }
 }

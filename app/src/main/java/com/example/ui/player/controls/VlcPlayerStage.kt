@@ -230,8 +230,14 @@ fun VlcPlayerStage(
             )
 
             if (controllerState.isResolving) {
+                val stageDetail = if (controllerState.candidateCount > 0) {
+                    "Kandidat ${controllerState.triedCandidateCount.coerceAtLeast(1)}/${controllerState.candidateCount} • ${controllerState.controllerState.name}"
+                } else {
+                    ""
+                }
                 ResolvingOverlay(
                     stageLabel = controllerState.pipelineStageLabel,
+                    stageDetail = stageDetail,
                     onSwitchToWeb = onSwitchToWeb
                 )
             }
@@ -256,6 +262,7 @@ fun VlcPlayerStage(
                 PlaybackErrorOverlay(
                     errorMessage = controllerState.playbackErrorMessage,
                     canTrySoftwareDecoder = !usingSoftwareDecoder,
+                    diagnosticsSummary = controllerState.diagnosticsSummary,
                     onRetry = onRetry,
                     onRetrySoftwareDecoder = onRetrySoftwareDecoder,
                     onSwitchToWeb = onSwitchToWeb,

@@ -3,6 +3,8 @@ package com.example.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -16,6 +18,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -74,27 +79,28 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
 
             is UiState.Success -> {
                 val detail = state.data
-                val autoSelectedEmbed = remember(detail.streamEmbeds, playbackPrefs.preferredServer) {
-                    val embeds = detail.streamEmbeds
-                    val prefToken = playbackPrefs.preferredServer.substringBefore(" ").trim()
-                    embeds.find {
-                        prefToken.length > 2 &&
-                            !prefToken.equals("Auto", ignoreCase = true) &&
-                            it.serverName.contains(prefToken, ignoreCase = true)
+                val normalizedEmbeds = remember(detail.streamEmbeds) {
+                    FormatUtils.normalizeServerEmbeds(detail.streamEmbeds)
+                }
+                val initialEmbed = remember(normalizedEmbeds, playbackPrefs.preferredServer) {
+                    val pref = playbackPrefs.preferredServer.trim()
+                    if (!pref.startsWith("Auto", ignoreCase = true) && pref.isNotBlank()) {
+                        normalizedEmbeds.find { it.serverName.equals(pref, ignoreCase = true) }
+                            ?: normalizedEmbeds.firstOrNull()
+                    } else {
+                        normalizedEmbeds.firstOrNull()
                     }
-                        ?: embeds.find { it.serverName.contains("1080p", ignoreCase = true) }
-                        ?: embeds.find { it.serverName.contains("720p", ignoreCase = true) }
-                        ?: embeds.find { it.serverName.contains("HD", ignoreCase = true) }
-                        ?: embeds.find { it.serverName.contains("Max", ignoreCase = true) }
-                        ?: embeds.firstOrNull()
                 }
 
-                var activeEmbedServer by remember(autoSelectedEmbed) {
-                    mutableStateOf(autoSelectedEmbed?.serverName.orEmpty())
+                var activeEmbedServer by remember(activeEpisodeUrl, initialEmbed) {
+                    mutableStateOf(initialEmbed?.serverName.orEmpty())
                 }
-                var activeIframeUrl by remember(autoSelectedEmbed) {
-                    mutableStateOf(autoSelectedEmbed?.iframeUrl.orEmpty())
+                var activeIframeUrl by remember(activeEpisodeUrl, initialEmbed) {
+                    mutableStateOf(initialEmbed?.iframeUrl.orEmpty())
                 }
+                var manualServerSelectionTick by remember(activeEpisodeUrl) { mutableLongStateOf(0L) }
+                var autoFastestTriggerTick by remember(activeEpisodeUrl) { mutableLongStateOf(0L) }
+                var showUnifiedDownloadDialog by remember(activeEpisodeUrl) { mutableStateOf(false) }
 
                 val animeDetail = (animeDetailState as? UiState.Success)?.data
                 val episodesList = animeDetail?.episodes ?: emptyList()
@@ -191,7 +197,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                             VlcVideoPlayer(
                                 title = detail.title,
                                 streamUrl = activeIframeUrl,
-                                streamEmbeds = detail.streamEmbeds,
+                                streamEmbeds = normalizedEmbeds,
                                 currentEpisodeIndex = currentEpisodeIndex,
                                 totalEpisodes = episodesList.size,
                                 hasPrevEpisode = prevEpisodeIndex != null,
@@ -214,7 +220,17 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                                 dataSaver = playbackPrefs.dataSaver,
                                 autoPlayNext = playbackPrefs.autoPlayNext,
                                 subtitleStyle = playbackPrefs.subtitleStyle,
+                                preferredQuality = playbackPrefs.defaultQuality,
+                                graphicsProfile = playbackPrefs.graphicsProfile,
+                                sourcePageUrl = activeEpisodeUrl,
                                 chapters = episodeChapters,
+                                preferredServer = playbackPrefs.preferredServer,
+                                manualServerSelectionTick = manualServerSelectionTick,
+                                autoFastestTriggerTick = autoFastestTriggerTick,
+                                onActiveServerChanged = { serverName, iframeUrl ->
+                                    if (serverName.isNotBlank()) activeEmbedServer = serverName
+                                    if (iframeUrl.isNotBlank()) activeIframeUrl = iframeUrl
+                                },
                                 onSaveProgress = { posMs, durMs ->
                                     viewModel.saveEpisodeProgress(activeEpisodeUrl, detail.title, posMs, durMs)
                                 },
@@ -235,20 +251,49 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
 
                     Spacer(modifier = Modifier.height(20.dp))
 
-                    // Server Switcher
+                    // Server Switcher (Server 1, Server 2, ... + Auto Tercepat)
                     Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                        Text(
-                            text = "Pilih Server Putar",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Pilih Server Putar",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            if (normalizedEmbeds.size > 1) {
+                                OutlinedButton(
+                                    onClick = { autoFastestTriggerTick++ },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("episode_auto_fastest_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bolt,
+                                        contentDescription = "Auto Tercepat",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Auto Tercepat",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                         Spacer(modifier = Modifier.height(10.dp))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            detail.streamEmbeds.forEachIndexed { idx, server ->
-                                val isSelected = activeEmbedServer == server.serverName
+                            normalizedEmbeds.forEachIndexed { idx, server ->
+                                val isSelected = activeEmbedServer == server.serverName ||
+                                    (activeEmbedServer.isBlank() && activeIframeUrl == server.iframeUrl)
                                 Box(
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = 48.dp)
@@ -266,6 +311,7 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
                                         .clickable {
                                             activeEmbedServer = server.serverName
                                             activeIframeUrl = server.iframeUrl
+                                            manualServerSelectionTick++
                                         }
                                         .padding(horizontal = 14.dp, vertical = 10.dp)
                                         .testTag("episode_server_$idx"),
@@ -331,136 +377,22 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
 
                     Spacer(modifier = Modifier.height(28.dp))
 
-                    // Download Mirrors
-                    Column(modifier = Modifier.padding(horizontal = 20.dp)) {
-                        Text(
-                            text = "Tautan Unduh • ${source.displayName}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        if (detail.downloads.isEmpty()) {
-                            Text(
-                                text = "Tautan unduh tidak tersedia untuk episode ini.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            detail.downloads.forEach { group ->
-                                Surface(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 6.dp),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-                                ) {
-                                    Column(modifier = Modifier.padding(14.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Icon(
-                                                    imageVector = Icons.Filled.Download,
-                                                    contentDescription = "Unduh",
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                Text(
-                                                    text = group.resolution,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    color = MaterialTheme.colorScheme.onSurface
-                                                )
-                                            }
-                                            MetaTagChip(text = group.format, accent = true)
-                                        }
-
-                                        Spacer(modifier = Modifier.height(12.dp))
-
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            group.links.forEach { linkItem ->
-                                                var showLinkDialog by remember { mutableStateOf(false) }
-
-                                                if (showLinkDialog) {
-                                                    AlertDialog(
-                                                        onDismissRequest = { showLinkDialog = false },
-                                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                        title = {
-                                                            Text(
-                                                                text = "${linkItem.host} (${group.resolution})",
-                                                                style = MaterialTheme.typography.titleMedium,
-                                                                color = MaterialTheme.colorScheme.onSurface
-                                                            )
-                                                        },
-                                                        text = {
-                                                            Text(
-                                                                text = linkItem.url,
-                                                                style = MaterialTheme.typography.bodySmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                                maxLines = 3,
-                                                                overflow = TextOverflow.Ellipsis
-                                                            )
-                                                        },
-                                                        confirmButton = {
-                                                            Button(
-                                                                onClick = {
-                                                                    showLinkDialog = false
-                                                                    try {
-                                                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                                        clipboard.setPrimaryClip(ClipData.newPlainText("Download Link", linkItem.url))
-                                                                        Toast.makeText(context, "Tautan disalin ke clipboard", Toast.LENGTH_SHORT).show()
-                                                                    } catch (_: Exception) {
-                                                                    }
-                                                                },
-                                                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                                                            ) {
-                                                                Text("Salin Tautan", fontWeight = FontWeight.SemiBold)
-                                                            }
-                                                        },
-                                                        dismissButton = {
-                                                            TextButton(
-                                                                onClick = { showLinkDialog = false },
-                                                                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
-                                                            ) {
-                                                                Text("Tutup")
-                                                            }
-                                                        }
-                                                    )
-                                                }
-
-                                                Box(
-                                                    modifier = Modifier
-                                                        .defaultMinSize(minHeight = 48.dp)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-                                                        .clickable { showLinkDialog = true }
-                                                        .padding(horizontal = 14.dp, vertical = 12.dp)
-                                                        .testTag("download_link_${linkItem.host}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = linkItem.host,
-                                                        style = MaterialTheme.typography.labelLarge,
-                                                        color = MaterialTheme.colorScheme.onSurface
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Unified Download Action Card
+                    UnifiedDownloadSection(
+                        sourceDisplayName = source.displayName,
+                        downloads = detail.downloads,
+                        onOpenDownloadDialog = { showUnifiedDownloadDialog = true }
+                    )
 
                     Spacer(modifier = Modifier.height(40.dp))
+                }
+
+                if (showUnifiedDownloadDialog && detail.downloads.isNotEmpty()) {
+                    UnifiedDownloadDialog(
+                        downloads = detail.downloads,
+                        preferredQuality = playbackPrefs.defaultQuality,
+                        onDismiss = { showUnifiedDownloadDialog = false }
+                    )
                 }
             }
 
@@ -475,4 +407,261 @@ fun EpisodeScreen(viewModel: AnimeViewModel) {
             else -> {}
         }
     }
+}
+
+@Composable
+internal fun UnifiedDownloadSection(
+    sourceDisplayName: String,
+    downloads: List<com.example.data.DownloadGroup>,
+    onOpenDownloadDialog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.padding(horizontal = 20.dp)) {
+        Text(
+            text = "Unduh Episode • $sourceDisplayName",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (downloads.isEmpty()) {
+            Text(
+                text = "Tautan unduh tidak tersedia untuk episode ini.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            val availableResText = remember(downloads) {
+                downloads.joinToString(", ") { it.resolution }
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Tersedia ${downloads.size} pilihan resolusi",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = availableResText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onOpenDownloadDialog,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("episode_download_unified_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = "Download Video",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Download Video", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun UnifiedDownloadDialog(
+    downloads: List<com.example.data.DownloadGroup>,
+    preferredQuality: String,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val defaultResIndex = remember(downloads, preferredQuality) {
+        val pref = preferredQuality.trim()
+        val idx = if (pref.isNotBlank() && !pref.equals("Auto", ignoreCase = true)) {
+            downloads.indexOfFirst { it.resolution.contains(pref, ignoreCase = true) }
+        } else -1
+        if (idx >= 0) idx else 0
+    }
+    var selectedResIndex by remember(downloads) { mutableIntStateOf(defaultResIndex) }
+    val safeResIndex = selectedResIndex.coerceIn(0, downloads.lastIndex)
+    val selectedGroup = downloads[safeResIndex]
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.testTag("episode_download_dialog"),
+        title = {
+            Text(
+                text = "Mau resolusi berapa?",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Pilih Resolusi",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    downloads.forEachIndexed { rIdx, group ->
+                        val isChosen = rIdx == safeResIndex
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isChosen) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceContainer
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isChosen) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { selectedResIndex = rIdx }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("download_res_option_$rIdx"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = group.resolution,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isChosen) Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = "Pilih Server Unduh (${selectedGroup.resolution} • ${selectedGroup.format})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (selectedGroup.links.isEmpty()) {
+                    Text(
+                        text = "Belum ada tautan mirror untuk resolusi ini.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    selectedGroup.links.forEachIndexed { mIdx, linkItem ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = linkItem.host,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    IconButton(
+                                        onClick = {
+                                            try {
+                                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                clipboard.setPrimaryClip(ClipData.newPlainText("Download Link", linkItem.url))
+                                                Toast.makeText(
+                                                    context,
+                                                    "Tautan ${linkItem.host} (${selectedGroup.resolution}) disalin",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } catch (_: Exception) {
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("download_mirror_copy_$mIdx")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.ContentCopy,
+                                            contentDescription = "Salin tautan ${linkItem.host}",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val url = linkItem.url.trim()
+                                            if (url.startsWith("https://", ignoreCase = true) ||
+                                                url.startsWith("http://", ignoreCase = true)
+                                            ) {
+                                                runCatching {
+                                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                                    context.startActivity(intent)
+                                                    onDismiss()
+                                                }.onFailure {
+                                                    Toast.makeText(context, "Tidak ada browser untuk membuka tautan", Toast.LENGTH_SHORT).show()
+                                                }
+                                            } else {
+                                                Toast.makeText(context, "Tautan unduh tidak valid", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("download_mirror_open_$mIdx")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                            contentDescription = "Buka tautan ${linkItem.host}",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Unduh", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text("Tutup")
+            }
+        }
+    )
 }
